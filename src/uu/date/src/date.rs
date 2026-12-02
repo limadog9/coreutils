@@ -169,12 +169,12 @@ enum DateError {
     #[cfg(feature = "json")]
     #[error("{}", translate!("date-error-json-out-of-range"))]
     JsonOutOfRange,
-    #[error("{}", translate!("date-error-expected-file-got-directory", "path" => .path))]
-    ExpectedFileGotDirectory { path: String },
     #[error("{}", translate!("date-error-cannot-set-date", "path" => .path, "error" => .error))]
     CannotSetDate { path: String, error: String },
     #[error("{}", translate!("date-error-invalid-format", "format" => .format, "error" => .error))]
     InvalidFormat { format: String, error: String },
+    #[error("{}", translate_text!("date-error-read", "path" => .path, "error" => .error))]
+    Read { path: String, error: String },
     #[cfg(target_os = "redox")]
     #[error("{}", translate!("date-error-setting-date-not-supported-redox"))]
     SettingDateNotSupportedRedox,
@@ -184,6 +184,12 @@ enum DateError {
 }
 
 impl UError for DateError {}
+
+#[derive(Debug)]
+enum DateInputError {
+    InvalidDate(String),
+    Read { path: String, error: std::io::Error },
+}
 
 /// Settings for this program, parsed from the command line
 struct Settings {
@@ -602,19 +608,25 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
                     parse(input)
                 };
 
-            let iter = std::iter::once(date);
+            let iter =
+                std::iter::once(date.map_err(|(input, _)| DateInputError::InvalidDate(input)));
             Box::new(iter)
         }
-        DateSource::Stdin => parse_dates_from_reader(std::io::stdin(), &now, trace.take()),
+        DateSource::Stdin => {
+            parse_dates_from_reader(std::io::stdin(), "-".to_string(), &now, trace.take())
+        }
         DateSource::File(ref path) => {
-            if path.is_dir() {
-                return Err(Box::new(DateError::ExpectedFileGotDirectory {
-                    path: path.quote().to_string(),
+            let quoted_path = path.as_os_str().maybe_quote().to_string();
+            let file = File::open(path).map_err_context(|| quoted_path.clone())?;
+            // These systems can allow read() to return raw directory entries.
+            #[cfg(any(target_os = "freebsd", target_os = "solaris", target_os = "illumos"))]
+            if file.metadata()?.is_dir() {
+                return Err(Box::new(DateError::Read {
+                    path: quoted_path,
+                    error: translate!("error-is-a-directory-text"),
                 }));
             }
-            let file =
-                File::open(path).map_err_context(|| path.as_os_str().maybe_quote().to_string())?;
-            parse_dates_from_reader(file, &now, trace.take())
+            parse_dates_from_reader(file, quoted_path, &now, trace.take())
         }
         DateSource::FileMtime(ref path) => {
             let metadata = std::fs::metadata(path)
@@ -679,12 +691,17 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
                 );
                 write_formatted_bytes(&mut stdout, formatted, &output)?;
             }
-            Err((input, _err)) => {
+            Err(DateInputError::InvalidDate(input)) => {
                 let _ = stdout.flush();
 
-                show!(DateError::InvalidDate {
-                    date: input.clone()
-                });
+                show!(DateError::InvalidDate { date: input });
+            }
+            Err(DateInputError::Read { path, error }) => {
+                let _ = stdout.flush();
+                return Err(Box::new(DateError::Read {
+                    path,
+                    error: strip_errno(&error),
+                }));
             }
         }
     }
@@ -1038,7 +1055,7 @@ fn date_for_display(date: ZonedDateTime, settings: &Settings) -> ZonedDateTime {
 /// and left out.
 #[cfg(feature = "json")]
 fn print_json_dates(
-    dates: impl Iterator<Item = Result<ParsedDateTime, (String, parse_datetime::ParseDateTimeError)>>,
+    dates: impl Iterator<Item = Result<ParsedDateTime, DateInputError>>,
     several: bool,
     settings: &Settings,
 ) -> UResult<()> {
@@ -1049,7 +1066,15 @@ fn print_json_dates(
                 records.push(json::to_json(&date_for_display(date, settings)));
             }
             Ok(ParsedDateTime::Extended(_)) => show!(DateError::JsonOutOfRange),
-            Err((input, _err)) => show!(DateError::InvalidDate { date: input }),
+            Err(DateInputError::InvalidDate(input)) => {
+                show!(DateError::InvalidDate { date: input });
+            }
+            Err(DateInputError::Read { path, error }) => {
+                return Err(Box::new(DateError::Read {
+                    path,
+                    error: strip_errno(&error),
+                }));
+            }
         }
     }
     let value = if several {
@@ -1574,17 +1599,28 @@ fn try_parse_with_abbreviation<S: AsRef<str>>(
 /// Returns a boxed iterator over the parse results.
 fn parse_dates_from_reader<R: Read + 'static>(
     reader: R,
+    path: String,
     now: &ZonedDateTime,
     mut trace: Option<debug::Trace>,
-) -> Box<
-    dyn Iterator<Item = Result<ParsedDateTime, (String, parse_datetime::ParseDateTimeError)>> + '_,
-> {
+) -> Box<dyn Iterator<Item = Result<ParsedDateTime, DateInputError>> + '_> {
     let mut reader = BufReader::new(reader);
     let mut bytes = Vec::new();
+    let mut failed = false;
     Box::new(std::iter::from_fn(move || {
-        bytes.clear();
-        if reader.read_until(b'\n', &mut bytes).ok()? == 0 {
+        if failed {
             return None;
+        }
+        bytes.clear();
+        match reader.read_until(b'\n', &mut bytes) {
+            Ok(0) => return None,
+            Ok(_) => {}
+            Err(error) => {
+                failed = true;
+                return Some(Err(DateInputError::Read {
+                    path: path.clone(),
+                    error,
+                }));
+            }
         }
         // GNU handles each line as a C string, so a NUL byte (or trailing LF) ends it
         if let Some(end) = bytes.iter().position(|&b| b == 0 || b == b'\n') {
@@ -1595,13 +1631,9 @@ fn parse_dates_from_reader<R: Read + 'static>(
             bytes.pop();
         }
         Some(match std::str::from_utf8(&bytes) {
-            Ok(s) => parse_date(s, now, trace.as_mut().map(|t| (s, t))),
-            // Report lines with invalid UTF-8 (with non-printable bytes
-            // octal-escaped like GNU) instead of silently stopping the input
-            Err(_) => Err((
-                escape_for_error(&bytes),
-                parse_datetime::ParseDateTimeError::InvalidInput,
-            )),
+            Ok(s) => parse_date(s, now, trace.as_mut().map(|t| (s, t)))
+                .map_err(|(input, _)| DateInputError::InvalidDate(input)),
+            Err(_) => Err(DateInputError::InvalidDate(escape_for_error(&bytes))),
         })
     }))
 }
@@ -2281,6 +2313,33 @@ fn set_system_datetime(date: ZonedDateTime) -> UResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_reader_reports_error_after_complete_lines() {
+        struct FailingReader;
+        impl Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("read failed"))
+            }
+        }
+
+        let reader = std::io::Cursor::new(b"@0\r\ninvalid\n@1\n").chain(FailingReader);
+        let now = Timestamp::UNIX_EPOCH.to_zoned_datetime(TimeZone::UTC);
+        let results: Vec<_> = parse_dates_from_reader(reader, "test input".to_string(), &now, None)
+            .take(5)
+            .collect();
+        assert_eq!(results.len(), 4);
+        assert!(results[0].is_ok());
+        assert!(
+            matches!(&results[1], Err(DateInputError::InvalidDate(input)) if input == "invalid")
+        );
+        assert!(results[2].is_ok());
+        assert!(matches!(
+            &results[3],
+            Err(DateInputError::Read { path, error })
+                if path == "test input" && error.to_string() == "read failed"
+        ));
+    }
 
     #[test]
     fn test_parse_military_timezone_with_offset() {
