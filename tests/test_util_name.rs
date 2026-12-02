@@ -359,7 +359,13 @@ fn test_utility_alias_symlink_chain(
     at.mkdir("bin");
     if real_binary_target {
         if std::fs::hard_link(&scene.bin_path, at.plus("bin/echo")).is_err() {
-            std::fs::copy(&scene.bin_path, at.plus("bin/echo")).unwrap();
+            // Copy in a child so a concurrent fork cannot inherit the writable
+            // descriptor and make the executable appear busy.
+            scene
+                .cmd("cp")
+                .arg(&scene.bin_path)
+                .arg(at.plus("bin/echo"))
+                .succeeds();
         }
     } else {
         symlink_file(&scene.bin_path, at.plus("bin/echo")).unwrap();
