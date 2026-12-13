@@ -74,6 +74,7 @@ struct OutputOptions {
     start_page: usize,
     end_page: Option<usize>,
     display_header_and_trailer: bool,
+    keep_input_form_feeds: bool,
     content_lines_per_page: usize,
     page_separator_char: String,
     column_mode_options: Option<ColumnModeOptions>,
@@ -96,7 +97,7 @@ struct FileLine {
     /// `None` for the blank filler cells of merged output.
     line_number: Option<usize>,
     line_content: Vec<u8>,
-    /// The last line of the input, which has no newline.
+    /// The line ended at a form feed or EOF instead of a newline.
     unterminated: bool,
 }
 
@@ -274,6 +275,7 @@ pub fn uu_app() -> Command {
         .arg(
             Arg::new(options::OMIT_HEADER)
                 .short('t')
+                .overrides_with(options::OMIT_PAGINATION)
                 .long(options::OMIT_HEADER)
                 .help(translate!("pr-help-omit-header"))
                 .action(ArgAction::SetTrue),
@@ -988,7 +990,9 @@ fn build_options(
         None => plus_range.unwrap_or((1, None)),
     };
 
-    let default_lines_per_page = if form_feed_used {
+    let omit_header = matches.get_flag(options::OMIT_HEADER);
+    let omit_pagination = matches.get_flag(options::OMIT_PAGINATION);
+    let default_lines_per_page = if form_feed_used && !omit_header && !omit_pagination {
         LINES_PER_PAGE_FOR_FORM_FEED
     } else {
         LINES_PER_PAGE
@@ -1001,19 +1005,15 @@ fn build_options(
     )
     .unwrap_or(Ok(default_lines_per_page))?;
 
-    // `pr --help` states the rule twice: a page length of 10 or less implies
-    // `-t`. At exactly 10 the old `<` left the header and trailer in place and
-    // subtracted them from the page, so the page had no room for content at all.
-    let page_length_le_ht = page_length <= (HEADER_LINES_PER_PAGE + TRAILER_LINES_PER_PAGE);
-
-    let display_header_and_trailer = !page_length_le_ht
-        && !matches.get_flag(options::OMIT_HEADER)
-        && !matches.get_flag(options::OMIT_PAGINATION);
-
-    let content_lines_per_page = if page_length_le_ht {
-        page_length
+    // A page too short for the header and trailer implies -t, which
+    // preserves input form feeds. Only -T suppresses them.
+    let header_and_trailer = HEADER_LINES_PER_PAGE + TRAILER_LINES_PER_PAGE;
+    let keep_input_form_feeds = omit_header || page_length <= header_and_trailer;
+    let display_header_and_trailer = !keep_input_form_feeds && !omit_pagination;
+    let content_lines_per_page = if display_header_and_trailer {
+        page_length - header_and_trailer
     } else {
-        page_length - (HEADER_LINES_PER_PAGE + TRAILER_LINES_PER_PAGE)
+        page_length
     };
 
     let page_separator_char = if matches.get_flag(options::FORM_FEED) {
@@ -1141,6 +1141,7 @@ fn build_options(
         start_page,
         end_page,
         display_header_and_trailer,
+        keep_input_form_feeds,
         content_lines_per_page,
         page_separator_char,
         column_mode_options,
@@ -1215,22 +1216,24 @@ fn pr(name: &OsStr, options: &OutputOptions) -> Result<i32, PrError> {
         return Ok(0);
     }
 
-    // Split the text into pages, and then print each line in each page.
-    for page_with_page_number in pages {
-        let page_number = page_with_page_number.0 + 1;
-        let page = page_with_page_number.1;
-        write_page(&mut writer, &page, options, page_number).map_err(PrError::Write)?;
+    for page in pages {
+        write_page(&mut writer, &page.lines, options, page.number).map_err(PrError::Write)?;
+        if options.keep_input_form_feeds && page.ends_with_form_feed {
+            writer.write_all(&[FF]).map_err(PrError::Write)?;
+        }
     }
+    writer.flush().map_err(PrError::Write)?;
 
     Ok(0)
 }
 
-/// A page of lines, along with its page number.
-type NumberedPage = (usize, Vec<FileLine>);
+struct NumberedPage {
+    number: usize,
+    lines: Vec<FileLine>,
+    ends_with_form_feed: bool,
+}
 
-/// Group lines of a file into pages.
-///
-/// Returns a list of the form `(page_num, lines)` and the total page count.
+/// Group lines of a file into pages, returning the selected pages and total page count.
 fn get_pages(
     options: &OutputOptions,
     file_id: usize,
@@ -1249,7 +1252,7 @@ fn get_pages(
 
     // We will collect each page into a list of pages, along with
     // its page number.
-    let mut pages: Vec<(usize, Vec<FileLine>)> = vec![];
+    let mut pages = vec![];
 
     // We will build each page iteratively, since one page may
     // contain multiple lines and may be interrupted by either a
@@ -1261,12 +1264,22 @@ fn get_pages(
     // beginning of the next line.
     let mut prev = 0;
 
+    // Merged files still use a blank line to represent an empty page.
+    let headerless = !options.display_header_and_trailer && options.merge_files_open == 1;
+
     // Keep a finished page if it is printed and start the next one. With an
     // explicit `-N`, a skipped page restarts the line numbering (pages past
     // `end_page` are never printed, so resetting there is harmless).
-    let mut finish_page = |page_num: &mut usize, page: &mut Vec<FileLine>, line_num: &mut usize| {
+    let mut finish_page = |page_num: &mut usize,
+                           page: &mut Vec<FileLine>,
+                           line_num: &mut usize,
+                           ends_with_form_feed| {
         if start_page <= *page_num + 1 && end_page.is_none_or(|e| *page_num < e) {
-            pages.push((*page_num, std::mem::take(page)));
+            pages.push(NumberedPage {
+                number: *page_num + 1,
+                lines: std::mem::take(page),
+                ends_with_form_feed,
+            });
         } else if let Some(n) = explicit_first_number {
             *line_num = n;
         }
@@ -1279,29 +1292,21 @@ fn get_pages(
     // and a page comprises several lines. A form feed character marks
     // the end of a page regardless of how many lines have been read.
     for i in memchr::memchr2_iter(FF, NL, buf) {
+        if i < prev {
+            continue;
+        }
         if buf[i] == FF {
-            // Treat everything up to (but not including) the form feed
-            // character as the last line of the page.
-            if i > 0 && i == prev && buf[i - 1] == NL {
-                // If the file has the pattern `\n\f`, don't treat the
-                // `\f` as its own line; instead ignore the empty line.
-            } else {
-                let file_line =
+            // The form feed can end an empty page without adding a line.
+            let blank_line = !headerless && (i == 0 || buf[i - 1] == FF);
+            if i > prev || blank_line {
+                let mut line =
                     FileLine::from_buf(file_id, page_num, line_num, &buf[prev..i], options)?;
-                page.push(file_line);
+                line.unterminated = headerless;
+                page.push(line);
                 line_num += 1;
             }
-
-            // Remember where the last line ended.
             prev = i + 1;
-
-            // The page is finished, so we add it to the list of
-            // pages and clear the `page` buffer for the next
-            // iteration.
-            //
-            // TODO Optimization opportunity: don't bother pushing
-            // lines and pages if we aren't going to display it.
-            finish_page(&mut page_num, &mut page, &mut line_num);
+            finish_page(&mut page_num, &mut page, &mut line_num, true);
         } else {
             // Add everything up to (but not including) the newline
             // character as one line of the page.
@@ -1321,7 +1326,12 @@ fn get_pages(
             // If the page is finished, add it to the list of pages
             // and clear the `page` buffer for the next iteration.
             if page.len() >= lines_needed_per_page {
-                finish_page(&mut page_num, &mut page, &mut line_num);
+                // A form feed immediately after the last newline of a
+                // full page belongs to that same page.
+                if headerless && buf.get(prev) == Some(&FF) {
+                    prev += 1;
+                }
+                finish_page(&mut page_num, &mut page, &mut line_num, false);
             }
         }
     }
@@ -1333,9 +1343,12 @@ fn get_pages(
         page.push(file_line);
     }
 
-    // Consider all trailing lines as the last page.
     if !page.is_empty() && start_page <= page_num + 1 && end_page.is_none_or(|e| page_num < e) {
-        pages.push((page_num, std::mem::take(&mut page)));
+        pages.push(NumberedPage {
+            number: page_num + 1,
+            lines: page,
+            ends_with_form_feed: false,
+        });
     }
 
     Ok((pages, page_num + 1))
@@ -1395,8 +1408,8 @@ fn get_file_line_groups(
         // Split the text into pages and collect each line for
         // subsequent grouping.
         let (pages, _) = get_pages(options, file_id, &buf)?;
-        for (_, mut page) in pages {
-            all_lines.append(&mut page);
+        for page in pages {
+            all_lines.extend(page.lines);
         }
     }
     // Sort each line by group number and then by line number.

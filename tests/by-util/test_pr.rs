@@ -983,6 +983,39 @@ fn test_form_feed_and_omit_header() {
     }
 }
 
+#[rstest]
+#[case::omit_header(&["-t", "-l12"], 12)]
+#[case::omit_pagination(&["-T", "-l12"], 12)]
+#[case::default_with_form_feed(&["-t", "-F"], 66)]
+fn test_headerless_page_length(#[case] args: &[&str], #[case] length: usize) {
+    let first_page = "line\n".repeat(length);
+    new_ucmd!()
+        .args(args)
+        .arg("+2:2")
+        .pipe_in(format!("{first_page}second page\n"))
+        .succeeds()
+        .stdout_only("second page\n");
+}
+
+#[rstest]
+#[case::single(&["-t"], "a\n\x0cb\n", "a\n\x0cb\n")]
+#[case::columns(&["-t", "-2", "-J", "-S:"], "a\nb\n\x0cc\nd\n", "a:b\n\x0cc:d\n")]
+#[case::numbered(&["-t", "-n:1"], "\x0ca\n\x0c\x0c\nb\n", "\x0c1:a\n\x0c\x0c2:b\n")]
+#[case::full_page(&["-t", "-l2"], "a\nb\n\x0cc\n", "a\nb\nc\n")]
+#[case::after_full_page(&["-t", "-l2", "+2:2"], "a\nb\n\x0c\x0cc\n", "\x0c")]
+#[case::last_page(&["-t", "+1:1", "-F"], "a\n\x0cb\n", "a\n\x0c")]
+#[case::double_space(&["-t", "-d"], "a\x0cb\n", "a\n\x0cb\n\n")]
+#[case::short_page(&["-l10"], "a\n\x0cb\n", "a\n\x0cb\n")]
+#[case::omit_pagination(&["-t", "-T"], "a\n\x0cb\n", "a\nb\n")]
+#[case::omit_header(&["-T", "-t"], "a\n\x0cb\n", "a\n\x0cb\n")]
+fn test_headerless_form_feeds(#[case] args: &[&str], #[case] input: &str, #[case] expected: &str) {
+    new_ucmd!()
+        .args(args)
+        .pipe_in(input)
+        .succeeds()
+        .stdout_only(expected);
+}
+
 #[test]
 fn test_new_line_followed_by_form_feed() {
     // Here we define the expected output.
