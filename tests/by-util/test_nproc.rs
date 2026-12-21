@@ -3,7 +3,7 @@
 // For the full copyright and license information, please view the LICENSE
 // file that was distributed with this source code.
 
-// spell-checker:ignore incorrectnumber
+// spell-checker:ignore incorrectnumber getaffinity getscheduler sched
 
 use uutests::new_ucmd;
 use uutests::util::TestScenario;
@@ -210,6 +210,46 @@ fn test_nproc_omp_num_threads_with_whitespace() {
         .succeeds();
     let nproc: u8 = result.stdout_str().trim().parse().unwrap();
     assert_eq!(nproc, 42);
+}
+
+#[cfg(all(target_os = "linux", not(wasi_runner)))]
+#[test]
+fn test_nproc_failed_scheduler_query() {
+    use std::process::Command;
+
+    let args = [
+        "-qq",
+        "-e",
+        "trace=sched_getscheduler,%file",
+        "-e",
+        "inject=sched_getscheduler:error=EPERM",
+    ];
+    if !Command::new("strace")
+        .args(args)
+        .arg("true")
+        .output()
+        .is_ok_and(|probe| probe.status.success())
+    {
+        eprintln!("skipping: strace fault injection is unavailable");
+        return;
+    }
+
+    let Ok(affinity) = rustix::thread::sched_getaffinity(None) else {
+        eprintln!("skipping: cannot determine CPU affinity");
+        return;
+    };
+
+    // musl can return ENOSYS without issuing a syscall. Check that nproc skips
+    // the quota lookup even when the host's quota wouldn't change the count.
+    let scene = TestScenario::new(util_name!());
+    scene
+        .cmd("strace")
+        .args(&args)
+        .arg(&scene.bin_path)
+        .arg(util_name!())
+        .succeeds()
+        .stdout_is(format!("{}\n", affinity.count()))
+        .stderr_does_not_contain("/proc/self/cgroup");
 }
 
 /// Run `nproc` in a transient systemd scope with CPU quotas (ignored by default due to
