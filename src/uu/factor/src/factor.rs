@@ -33,6 +33,30 @@ const DELIM_SPACE: u8 = b' ';
 const DELIM_TAB: u8 = b'\t';
 const DELIM_NULL: u8 = b'\0';
 
+// Keep batches within PIPE_BUF so parallel writers don't interleave short lines.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly",
+))]
+const OUTPUT_BUFFER_SIZE: usize = rustix::pipe::PIPE_BUF;
+
+// Keep the existing batch size on Windows and other targets without PIPE_BUF.
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly",
+)))]
+const OUTPUT_BUFFER_SIZE: usize = 4 * 1024;
+
 #[derive(Debug, PartialEq, Eq)]
 enum Number {
     U64(u64),
@@ -42,10 +66,9 @@ enum Number {
 
 fn write_factors_str(
     num_str: &[u8],
-    w: &mut io::BufWriter<impl Write>,
+    w: &mut impl Write,
     out: &mut Vec<u8>,
     print_exponents: bool,
-    flush_each: bool,
 ) -> UResult<()> {
     let parsed = parse_num(num_str);
     let Ok(x) = parsed else {
@@ -75,10 +98,8 @@ fn write_factors_str(
             write_result(out, &x, prime_factors, print_exponents)
         }
     }
-    // Handing BufWriter whole lines means it only ever writes out complete lines,
-    // so parallel runs appending to one file never interleave mid-line.
+    // Give BufWriter whole lines so it flushes between results.
     .and_then(|()| w.write_all(out))
-    .and_then(|()| if flush_each { w.flush() } else { Ok(()) })
     .map_err_context(|| translate!("factor-error-write-error"))
 }
 
@@ -176,23 +197,18 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     // If matches find --exponents flag than variable print_exponents is true and p^e output format will be used.
     let print_exponents = matches.get_flag(options::EXPONENTS);
 
-    let stdout = stdout();
     let values = matches.get_many::<String>(options::NUMBER);
     // Show each result while typing, including when output is piped elsewhere.
-    let flush_each = stdout.is_terminal() || (values.is_none() && stdin().is_terminal());
-    // use a smaller buffer here to pass a GNU test.
-    let mut w = io::BufWriter::with_capacity(4 * 1024, stdout.lock());
+    let interactive = stdout().is_terminal() || (values.is_none() && stdin().is_terminal());
+    let mut w = uucore::io::stdout_line();
+    if !interactive {
+        w = Box::new(io::BufWriter::with_capacity(OUTPUT_BUFFER_SIZE, w));
+    }
     let mut out = Vec::new();
 
     if let Some(values) = values {
         for number in values {
-            write_factors_str(
-                number.as_bytes(),
-                &mut w,
-                &mut out,
-                print_exponents,
-                flush_each,
-            )?;
+            write_factors_str(number.as_bytes(), &mut w, &mut out, print_exponents)?;
         }
     } else {
         // std::io::Stdin treats EBADF as EOF.
@@ -218,13 +234,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
                     {
                         let has_null = line.get(i) == Some(&DELIM_NULL);
                         if display && (prev != i || has_null) {
-                            write_factors_str(
-                                &line[prev..i],
-                                &mut w,
-                                &mut out,
-                                print_exponents,
-                                flush_each,
-                            )?;
+                            write_factors_str(&line[prev..i], &mut w, &mut out, print_exponents)?;
                         }
                         (display, prev) = (!has_null, i + 1);
                     }
@@ -319,10 +329,10 @@ mod tests {
         let mut writer = io::BufWriter::with_capacity(32, RecordWriter::default());
         let mut record = Vec::new();
         for _ in 0..50 {
-            write_factors_str(b"2", &mut writer, &mut record, false, false).unwrap();
+            write_factors_str(b"2", &mut writer, &mut record, false).unwrap();
         }
         // A record larger than the buffer is still one write.
-        write_factors_str(b"1048576", &mut writer, &mut record, false, false).unwrap();
+        write_factors_str(b"1048576", &mut writer, &mut record, false).unwrap();
         writer.flush().unwrap();
         let writes = &writer.get_ref().0;
         assert!(writes.len() < 50);

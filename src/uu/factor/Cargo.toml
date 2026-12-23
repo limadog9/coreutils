@@ -20,7 +20,7 @@ num-prime = { workspace = true }
 uucore = { workspace = true, features = ["rustix"] }
 
 [target.'cfg(any(unix, target_os = "wasi"))'.dependencies]
-rustix = { workspace = true, features = ["std", "stdio"] }
+rustix = { workspace = true, features = ["pipe", "std", "stdio"] }
 
 [[bin]]
 name = "factor"
