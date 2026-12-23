@@ -195,9 +195,12 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             )?;
         }
     } else {
-        let stdin = stdin();
-        let lines = stdin.lock().split(LF);
-        for line in lines {
+        // std::io::Stdin treats EBADF as EOF.
+        #[cfg(any(unix, target_os = "wasi"))]
+        let input = io::BufReader::new(uucore::io::RawReader(rustix::stdio::stdin()));
+        #[cfg(not(any(unix, target_os = "wasi")))]
+        let input = stdin().lock();
+        for line in input.split(LF) {
             match line {
                 Ok(line) => {
                     // Ignore CR on Windows if present; disabled everywhere else for GNU compatibility.
