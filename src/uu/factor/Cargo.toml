@@ -22,6 +22,9 @@ uucore = { workspace = true, features = ["rustix"] }
 [target.'cfg(any(unix, target_os = "wasi"))'.dependencies]
 rustix = { workspace = true, features = ["std", "stdio"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [[bin]]
 name = "factor"
 path = "src/main.rs"

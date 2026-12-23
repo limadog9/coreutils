@@ -3422,6 +3422,7 @@ dependencies = [
  "clap",
  "codspeed-divan-compat",
  "fluent",
+ "libc",
  "memchr",
  "num-bigint",
  "num-prime",
