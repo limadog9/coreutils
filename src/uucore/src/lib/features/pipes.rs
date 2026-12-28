@@ -94,25 +94,35 @@ pub fn splice_unbounded_auto<const DEST_IS_STDOUT: bool>(
     source: &impl AsFd,
     dest: &mut impl AsFd,
 ) -> SpliceRes {
+    use rustix::fs;
+    // fcntl for input would not improve throughput since
+    // - sender with splice probably increased size already
+    // - sender without splice is bottleneck
+    // Reuse it as a hint to avoid unnecessary `fstat(2)`.
+    let dest_is_pipe = (!DEST_IS_STDOUT || !STDOUT_RESIZE_TRIED.replace(true))
+        && fcntl_setpipe_size(&dest, MAX_ROOTLESS_PIPE_SIZE).is_ok();
+    // `{ cmd | cat } 2>&1 > dest` avoids `splice(2)` as it does not take `f_pos_lock`
+    // which does not support mixing with `write(2)`.
+    // GNU stull uses it with other cases e.g. `{ cmd & cat file; } > dest`
+    // since thre is no real usecases and providing non-deterministic ordering.
+    // pre-generate page caches.
+    if fs::fadvise(source, 0, None, fs::Advice::Sequential).is_err()
+        // block device has no `f_pos_lock`
+        && !dest_is_pipe && fs::fstat(&dest).is_ok_and(|s| fs::FileType::from_raw_mode(s.st_mode).is_file())
+    {
+        return Ok(Err(()));
+    }
     let cached = PIPE_CACHE.take();
     let is_new_pipe = cached.is_none();
     let Ok((pipe_rd, pipe_wr)) = cached.map_or_else(std::io::pipe, Ok) else {
         return Ok(Err(()));
     };
-    // fcntl for input would not improve throughput since
-    // - sender with splice probably increased size already
-    // - sender without splice is bottleneck
-    if !DEST_IS_STDOUT || !STDOUT_RESIZE_TRIED.replace(true) {
-        let _ = fcntl_setpipe_size(&mut *dest, MAX_ROOTLESS_PIPE_SIZE);
-    }
     // Resize broker after dest since only succeeding to resize broker wastes pipe size
     // (if dest is a pipe).
     if is_new_pipe {
         let _ = fcntl_setpipe_size(&pipe_rd, MAX_ROOTLESS_PIPE_SIZE);
     }
 
-    // pre-generate page caches for splice
-    let _ = rustix::fs::fadvise(source, 0, None, rustix::fs::Advice::Sequential);
     // 1st error is used to detect missing support for splice
     let res = match splice(&source, &pipe_wr, MAX_ROOTLESS_PIPE_SIZE) {
         Ok(0) => Ok(()),
