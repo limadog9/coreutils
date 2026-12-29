@@ -51,6 +51,8 @@ pub struct ChunkContents<'a> {
 pub struct LineData<'a> {
     pub selections: Vec<&'a [u8]>,
     pub num_infos: Vec<NumInfo>,
+    /// Each line holds its fixed-point key instead of an index into `parsed_floats`.
+    pub fixed_point: bool,
     pub parsed_floats: Vec<GeneralBigDecimalParseResult>,
     pub line_num_floats: Vec<Option<f64>>,
     /// Arena buffer holding all collation sort keys concatenated.
@@ -266,6 +268,7 @@ pub fn read<T: Read>(
             };
             let read = &buffer[..read];
             let mut line_data = LineData {
+                fixed_point: false,
                 selections,
                 num_infos,
                 parsed_floats,
@@ -294,6 +297,98 @@ pub fn read<T: Read>(
     Ok(should_continue)
 }
 
+// Split the available digits evenly between the integer and fractional
+// parts. Using the same unit across chunks also makes merging cheap.
+pub const FIXED_SCALE: u32 = isize::MAX.ilog10() / 2;
+
+/// Parse a short decimal prefix exactly. Exponents, hex, non-numbers and
+/// anything outside the fixed-point range go through the full parser.
+fn fixed_decimal(bytes: &[u8], decimal: u8) -> Option<isize> {
+    let (negative, digits) = match bytes.trim_ascii_start() {
+        [b'-', tail @ ..] => (true, tail),
+        [b'+', tail @ ..] => (false, tail),
+        digits => (false, digits),
+    };
+    let mut value = 0isize;
+    let mut count = 0;
+    let mut point = None;
+    for &b in digits {
+        if b.is_ascii_digit() {
+            // Even an all-nines coefficient of this length fits in isize.
+            if count == isize::MAX.ilog10() {
+                return None;
+            }
+            value = value * 10 + isize::from(b - b'0');
+            count += 1;
+        } else if b == decimal && point.is_none() {
+            point = Some(count);
+        } else if b.is_ascii_whitespace() {
+            break;
+        } else {
+            return None;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let scale = count - point.unwrap_or(count);
+    let shift = FIXED_SCALE.checked_sub(scale)?;
+    value = value.checked_mul(10isize.pow(shift))?;
+    Some(if negative { -value } else { value })
+}
+
+/// With no fields to tokenize, each line can be parsed independently.
+/// When all numbers share a scale, comparing their coefficients is exact.
+fn parse_general_numeric_lines<'a>(
+    lines: &mut [Line<'a>],
+    selector: &crate::FieldSelector,
+    line_data: &mut LineData<'a>,
+) {
+    let key = |line: &'a [u8]| &line[selector.get_range(line, None)];
+    let decimal = crate::locale_decimal_pt();
+    let compact = |line: &mut Line<'a>| {
+        if let Some(n) = fixed_decimal(key(line.line), decimal) {
+            line.index = n.cast_unsigned();
+            true
+        } else {
+            false
+        }
+    };
+    // A failed attempt can leave any subset of the indices overwritten.
+    // Restore them while collecting the full keys in input order.
+    let parse = |(index, line): (usize, &mut Line<'a>)| {
+        line.index = index;
+        crate::parse_general_numeric(key(line.line))
+    };
+    // Leave small chunks on the reader to avoid a pool round trip.
+    #[cfg(not(target_os = "wasi"))]
+    if lines.len() >= 8192
+        && rayon::current_num_threads() > 1
+        && let [first, rest @ .., last] = lines
+    {
+        use rayon::prelude::*;
+        // Reject common headers or trailers before dispatching a full pass.
+        if compact(first) && compact(last) && rest.par_iter_mut().with_min_len(1024).all(compact) {
+            line_data.fixed_point = true;
+        } else {
+            lines
+                .par_iter_mut()
+                .enumerate()
+                .with_min_len(1024)
+                .map(parse)
+                .collect_into_vec(&mut line_data.parsed_floats);
+        }
+        return;
+    }
+    if lines.iter_mut().all(compact) {
+        line_data.fixed_point = true;
+    } else {
+        line_data
+            .parsed_floats
+            .extend(lines.iter_mut().enumerate().map(parse));
+    }
+}
+
 /// Split `read` into `Line`s, and add them to `lines`.
 fn parse_lines<'a>(
     read: &'a [u8],
@@ -317,15 +412,8 @@ fn parse_lines<'a>(
     assert!(line_data.collation_key_ends.is_empty());
     token_buffer.clear();
     let mut estimated = (*line_count_hint).max(1);
-    let mut exact_line_count = None;
     if *line_count_hint == 0 || read.len() <= SMALL_CHUNK_BYTES {
-        let count = if read.is_empty() {
-            1
-        } else {
-            memchr_iter(separator, read).count() + 1
-        };
-        exact_line_count = Some(count);
-        estimated = count;
+        estimated = memchr_iter(separator, read).count() + 1;
     } else if estimated == 1 {
         const LINE_LEN_HINT: usize = 128;
         estimated = (read.len() / LINE_LEN_HINT).clamp(1, 1024);
@@ -341,29 +429,39 @@ fn parse_lines<'a>(
             .num_infos
             .reserve(estimated.saturating_mul(settings.precomputed.num_infos_per_line));
     }
+    if settings.precomputed.whole_line_numeric {
+        line_data.line_num_floats.reserve(estimated);
+    }
+    let mut start = 0;
+    let records = memchr_iter(separator, read)
+        .chain(std::iter::once(read.len()))
+        .map(|end| {
+            let line = &read[start..end];
+            start = end + 1;
+            line
+        })
+        .enumerate();
+    if let Some(selector) = settings.single_general_numeric()
+        && !selector.needs_tokens
+    {
+        lines.extend(records.map(|(index, line)| Line { line, index }));
+        *line_count_hint = lines.len();
+        parse_general_numeric_lines(lines, selector, line_data);
+        return;
+    }
     if settings.precomputed.floats_per_line > 0 {
         line_data
             .parsed_floats
             .reserve(estimated.saturating_mul(settings.precomputed.floats_per_line));
     }
-    if settings.precomputed.whole_line_numeric {
-        line_data.line_num_floats.reserve(estimated);
-    }
-    let mut start = 0usize;
-    let mut index = 0usize;
-    for sep_idx in memchr_iter(separator, read) {
-        let line = &read[start..sep_idx];
+    for (index, line) in records {
         lines.push(Line::create(line, index, line_data, token_buffer, settings));
-        index += 1;
-        start = sep_idx + 1;
     }
-    let line = &read[start..];
-    lines.push(Line::create(line, index, line_data, token_buffer, settings));
     #[cfg(feature = "i18n-collator")]
     if settings.precomputed.folded_keys_per_line > 0 {
         line_data.compute_folded_keys(lines, settings);
     }
-    *line_count_hint = exact_line_count.unwrap_or(index + 1);
+    *line_count_hint = lines.len();
 }
 
 /// Read from `file` into `buffer`.

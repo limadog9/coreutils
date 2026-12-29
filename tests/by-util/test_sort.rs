@@ -3142,6 +3142,65 @@ fn test_sort_general_numeric_extremes() {
         .stdout_is(output);
 }
 
+#[rstest]
+#[case::newline('\n', &["-g"])]
+#[case::nul('\0', &["-g", "-z"])]
+fn test_parallel_general_numeric_stable(#[case] sep: char, #[case] args: &[&str]) {
+    // Span several parallel jobs. Equal keys must retain their input order,
+    // including the last record, which has no terminator.
+    let mut input = String::new();
+    let mut ones = String::new();
+    let mut twos = String::new();
+    for i in 0..5000 {
+        let two = if i % 2 == 0 { "2e+0" } else { "0x1p+1" };
+        write!(input, "{two} {i}{sep}1 {i}{sep}").unwrap();
+        write!(ones, "1 {i}{sep}").unwrap();
+        write!(twos, "{two} {i}{sep}").unwrap();
+    }
+    input.push_str("1 last");
+    new_ucmd!()
+        .args(&["--parallel=4", "-s"])
+        .args(args)
+        .pipe_in(input)
+        .succeeds()
+        .stdout_is(format!("{ones}1 last{sep}{twos}"));
+}
+
+#[rstest]
+#[case::fixed_point("1.2500", "")]
+#[case::extra_precision("1.25000000000000000001", "1.25000000000000000001\n")]
+fn test_parallel_general_numeric_unique(#[case] middle: &str, #[case] extra: &str) {
+    // One key can force the whole chunk back to full precision after
+    // other workers have already stored fixed-point values.
+    let rows = "1.25\n-0\n+.0\n-.125\n".repeat(1500);
+    new_ucmd!()
+        .args(&["-gu", "--parallel=4"])
+        .pipe_in(format!("{rows}{middle}\n{rows}"))
+        .succeeds()
+        .stdout_is(format!("-.125\n-0\n1.25\n{extra}"));
+}
+
+#[test]
+#[uutests::wasi_ignore(NoThreadSpawning)]
+fn test_merge_general_numeric_mixed_precision() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("decimals", "-2.25\n.5\n1.25\n");
+    at.write("exponents", "-3e0\n5e-1\n1.25000000000000000001\n");
+    ucmd.args(&["-gmu", "decimals", "exponents"])
+        .succeeds()
+        .stdout_is("-3e0\n-2.25\n.5\n1.25\n1.25000000000000000001\n");
+}
+
+#[test]
+fn test_general_numeric_key_reverse_ties() {
+    // Reverse the numeric key only. Break ties in whole-line order.
+    new_ucmd!()
+        .arg("-k1.2gr")
+        .pipe_in("b2\na1\na2e+0\n")
+        .succeeds()
+        .stdout_is("a2e+0\nb2\na1\n");
+}
+
 #[test]
 fn test_g_float_locale_decimal_separator() {
     let Ok(locale_fr_utf8) = env::var("LOCALE_FR_UTF8") else {

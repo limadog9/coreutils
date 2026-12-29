@@ -427,6 +427,14 @@ impl GlobalSettings {
         self.precomputed.whole_line_numeric = self.can_use_whole_line_numeric();
     }
 
+    /// A single general numeric key needs only one parsed value per line.
+    fn single_general_numeric(&self) -> Option<&FieldSelector> {
+        match self.selectors.as_slice() {
+            [selector] if self.precomputed.floats_per_line == 1 => Some(selector),
+            _ => None,
+        }
+    }
+
     /// Returns true when a number parsed from the whole line can stand in for
     /// the key.
     ///
@@ -710,6 +718,7 @@ type Field = Range<usize>;
 #[derive(Clone, Debug)]
 pub struct Line<'a> {
     line: &'a [u8],
+    // With a fixed-scale key this slot holds the coefficient instead.
     index: usize,
 }
 
@@ -1419,12 +1428,7 @@ impl FieldSelector {
             range_str = &range_str[num_range];
             Selection::WithNumInfo(range_str, info)
         } else if self.settings.mode == SortMode::GeneralNumeric {
-            // Parse this number as BigDecimal, as this is the requirement for general numeric sorting.
-            let decimal_pt = locale_decimal_pt();
-            Selection::AsBigDecimal(general_bd_parse(
-                &range_str[get_leading_gen(range_str, decimal_pt)],
-                decimal_pt,
-            ))
+            Selection::AsBigDecimal(parse_general_numeric(range_str))
         } else {
             // This is not a numeric sort, so we don't need a NumCache.
             Selection::Str(range_str)
@@ -2778,7 +2782,21 @@ fn exec(
 }
 
 fn sort_by<'a>(unsorted: &mut Vec<Line<'a>>, settings: &GlobalSettings, line_data: &LineData<'a>) {
-    let cmp = |a: &Line<'a>, b: &Line<'a>| compare_by(a, b, settings, line_data, line_data);
+    let numeric_key = settings.single_general_numeric();
+    let cmp = |a: &Line<'a>, b: &Line<'a>| {
+        if let Some(selector) = numeric_key {
+            let cmp = general_numeric_compare(a.index, b.index, line_data, line_data);
+            if cmp == Ordering::Equal {
+                last_resort_compare(a, b, settings)
+            } else if selector.settings.reverse {
+                cmp.reverse()
+            } else {
+                cmp
+            }
+        } else {
+            compare_by(a, b, settings, line_data, line_data)
+        }
+    };
     // WASI does not support threads, so use non-parallel sort to avoid
     // rayon's thread pool which triggers an unreachable trap.
     if settings.stable || settings.unique {
@@ -2978,12 +2996,16 @@ fn compare_lines<'a, const FOLDED_KEYS: bool>(
                 human_numeric_str_cmp((a_str, a_num_info), (b_str, b_num_info))
             }
             SortMode::GeneralNumeric => {
-                let a_float = &a_line_data.parsed_floats
-                    [a.index * global_settings.precomputed.floats_per_line + parsed_float_index];
-                let b_float = &b_line_data.parsed_floats
-                    [b.index * global_settings.precomputed.floats_per_line + parsed_float_index];
+                // Fixed-point keys always have a stride of one and offset zero.
+                let stride = global_settings.precomputed.floats_per_line;
+                let offset = parsed_float_index;
                 parsed_float_index += 1;
-                general_numeric_compare(a_float, b_float)
+                general_numeric_compare(
+                    a.index * stride + offset,
+                    b.index * stride + offset,
+                    a_line_data,
+                    b_line_data,
+                )
             }
             SortMode::Month => month_compare(a_str, b_str),
             SortMode::Version if settings.ignore_case => {
@@ -3044,7 +3066,10 @@ fn compare_lines<'a, const FOLDED_KEYS: bool>(
         }
     }
 
-    // Call "last resort compare" if all selectors returned Equal
+    last_resort_compare(a, b, global_settings)
+}
+
+fn last_resort_compare(a: &Line<'_>, b: &Line<'_>, global_settings: &GlobalSettings) -> Ordering {
     let cmp = if global_settings.mode == SortMode::Random
         || global_settings.stable
         || global_settings.unique
@@ -3100,15 +3125,7 @@ fn get_leading_gen(inp: &[u8], decimal_pt: u8) -> Range<usize> {
             return leading_whitespace_len..(leading_whitespace_len + end);
         }
     }
-    // Make this iter peekable to see if next char is numeric
-    let mut char_indices = itertools::peek_nth(trimmed.iter().enumerate());
-
-    let first = char_indices.peek();
-
-    if matches!(first, Some((_, NEGATIVE | POSITIVE))) {
-        char_indices.next();
-    }
-
+    let mut char_indices = trimmed.iter().enumerate().skip(sign_len);
     let mut had_e_notation = false;
     let mut had_decimal_pt = false;
     let mut had_hex_notation: bool = false;
@@ -3118,7 +3135,7 @@ fn get_leading_gen(inp: &[u8], decimal_pt: u8) -> Range<usize> {
         }
 
         if c.is_ascii_digit() {
-            if c == b'0' && matches!(char_indices.peek(), Some((_, b'x' | b'X'))) {
+            if c == b'0' && matches!(trimmed.get(idx + 1), Some(b'x' | b'X')) {
                 had_hex_notation = true;
                 char_indices.next();
             }
@@ -3132,31 +3149,23 @@ fn get_leading_gen(inp: &[u8], decimal_pt: u8) -> Range<usize> {
         let is_decimal_e = (c == b'e' || c == b'E') && !had_hex_notation;
         let is_hex_e = (c == b'p' || c == b'P') && had_hex_notation;
         if (is_decimal_e || is_hex_e) && !had_e_notation {
-            // we can only consume the 'e' if what follow is either a digit, or a sign followed by a digit.
-            if let Some(&(_, &next_char)) = char_indices.peek() {
-                if (next_char == b'+' || next_char == b'-')
-                    && matches!(
-                        char_indices.peek_nth(1),
-                        Some((_, c)) if c.is_ascii_digit()
-                    )
-                {
-                    // Consume the sign. The following digits will be consumed by the main loop.
+            // An exponent requires at least one digit after the optional sign.
+            match &trimmed[idx + 1..] {
+                [b'+' | b'-', b'0'..=b'9', ..] => {
                     char_indices.next();
-                    had_e_notation = true;
-                    continue;
                 }
-                if next_char.is_ascii_digit() {
-                    had_e_notation = true;
-                    continue;
-                }
+                [b'0'..=b'9', ..] => {}
+                _ => return leading_whitespace_len..(leading_whitespace_len + idx),
             }
+            had_e_notation = true;
+            continue;
         }
         return leading_whitespace_len..(leading_whitespace_len + idx);
     }
     leading_whitespace_len..inp.len()
 }
 
-#[derive(Clone, PartialEq, PartialOrd, Debug)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum GeneralBigDecimalParseResult {
     Invalid,
     MinusNan,
@@ -3166,10 +3175,10 @@ pub enum GeneralBigDecimalParseResult {
     Infinity,
 }
 
-/// Parse the beginning string into a [`GeneralBigDecimalParseResult`].
-/// Using a [`GeneralBigDecimalParseResult`] instead of [`ExtendedBigDecimal`] is necessary to correctly order floats.
-#[inline(always)]
-fn general_bd_parse(a: &[u8], decimal_pt: u8) -> GeneralBigDecimalParseResult {
+/// Parse the leading number, retaining the ordering of special values for `-g`.
+fn parse_general_numeric(bytes: &[u8]) -> GeneralBigDecimalParseResult {
+    let decimal_pt = locale_decimal_pt();
+    let a = &bytes[get_leading_gen(bytes, decimal_pt)];
     let parsed_bytes = (decimal_pt != DECIMAL_PT).then(|| {
         a.iter()
             .map(|&b| if b == decimal_pt { DECIMAL_PT } else { b })
@@ -3204,14 +3213,31 @@ fn general_bd_parse(a: &[u8], decimal_pt: u8) -> GeneralBigDecimalParseResult {
     }
 }
 
-/// Compares two floats, with errors and non-numerics assumed to be -inf.
-/// Stops coercing at the first non-numeric char.
-/// We explicitly need to convert to f64 in this case.
+#[inline(always)]
 fn general_numeric_compare(
-    a: &GeneralBigDecimalParseResult,
-    b: &GeneralBigDecimalParseResult,
+    a: usize,
+    b: usize,
+    left: &LineData<'_>,
+    right: &LineData<'_>,
 ) -> Ordering {
-    a.partial_cmp(b).unwrap()
+    // Merging or checking may cross chunks with different representations.
+    fn expand(key: usize) -> GeneralBigDecimalParseResult {
+        let value = BigDecimal::new(key.cast_signed().into(), i64::from(chunks::FIXED_SCALE));
+        GeneralBigDecimalParseResult::Number(value)
+    }
+
+    // Keep the arbitrary-precision comparison out of the fixed-point sort loop.
+    #[inline(never)]
+    fn compare(a: &GeneralBigDecimalParseResult, b: &GeneralBigDecimalParseResult) -> Ordering {
+        a.cmp(b)
+    }
+
+    match (left.fixed_point, right.fixed_point) {
+        (true, true) => a.cast_signed().cmp(&b.cast_signed()),
+        (false, false) => compare(&left.parsed_floats[a], &right.parsed_floats[b]),
+        (true, false) => compare(&expand(a), &right.parsed_floats[b]),
+        (false, true) => compare(&left.parsed_floats[a], &expand(b)),
+    }
 }
 
 /// Generate a 128-bit salt from a uniform RNG distribution.
