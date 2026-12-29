@@ -427,6 +427,14 @@ impl GlobalSettings {
         self.precomputed.whole_line_numeric = self.can_use_whole_line_numeric();
     }
 
+    /// A single general numeric key needs only one parsed value per line.
+    fn single_general_numeric(&self) -> Option<&FieldSelector> {
+        match self.selectors.as_slice() {
+            [selector] if self.precomputed.floats_per_line == 1 => Some(selector),
+            _ => None,
+        }
+    }
+
     /// Returns true when a number parsed from the whole line can stand in for
     /// the key.
     ///
@@ -1419,12 +1427,7 @@ impl FieldSelector {
             range_str = &range_str[num_range];
             Selection::WithNumInfo(range_str, info)
         } else if self.settings.mode == SortMode::GeneralNumeric {
-            // Parse this number as BigDecimal, as this is the requirement for general numeric sorting.
-            let decimal_pt = locale_decimal_pt();
-            Selection::AsBigDecimal(general_bd_parse(
-                &range_str[get_leading_gen(range_str, decimal_pt)],
-                decimal_pt,
-            ))
+            Selection::AsBigDecimal(parse_general_numeric(range_str))
         } else {
             // This is not a numeric sort, so we don't need a NumCache.
             Selection::Str(range_str)
@@ -2778,7 +2781,24 @@ fn exec(
 }
 
 fn sort_by<'a>(unsorted: &mut Vec<Line<'a>>, settings: &GlobalSettings, line_data: &LineData<'a>) {
-    let cmp = |a: &Line<'a>, b: &Line<'a>| compare_by(a, b, settings, line_data, line_data);
+    let numeric_key = settings.single_general_numeric();
+    let cmp = |a: &Line<'a>, b: &Line<'a>| {
+        if let Some(selector) = numeric_key {
+            let cmp = general_numeric_compare(
+                &line_data.parsed_floats[a.index],
+                &line_data.parsed_floats[b.index],
+            );
+            if cmp == Ordering::Equal {
+                last_resort_compare(a, b, settings)
+            } else if selector.settings.reverse {
+                cmp.reverse()
+            } else {
+                cmp
+            }
+        } else {
+            compare_by(a, b, settings, line_data, line_data)
+        }
+    };
     // WASI does not support threads, so use non-parallel sort to avoid
     // rayon's thread pool which triggers an unreachable trap.
     if settings.stable || settings.unique {
@@ -3044,7 +3064,10 @@ fn compare_lines<'a, const FOLDED_KEYS: bool>(
         }
     }
 
-    // Call "last resort compare" if all selectors returned Equal
+    last_resort_compare(a, b, global_settings)
+}
+
+fn last_resort_compare(a: &Line<'_>, b: &Line<'_>, global_settings: &GlobalSettings) -> Ordering {
     let cmp = if global_settings.mode == SortMode::Random
         || global_settings.stable
         || global_settings.unique
@@ -3100,15 +3123,7 @@ fn get_leading_gen(inp: &[u8], decimal_pt: u8) -> Range<usize> {
             return leading_whitespace_len..(leading_whitespace_len + end);
         }
     }
-    // Make this iter peekable to see if next char is numeric
-    let mut char_indices = itertools::peek_nth(trimmed.iter().enumerate());
-
-    let first = char_indices.peek();
-
-    if matches!(first, Some((_, NEGATIVE | POSITIVE))) {
-        char_indices.next();
-    }
-
+    let mut char_indices = trimmed.iter().enumerate().skip(sign_len);
     let mut had_e_notation = false;
     let mut had_decimal_pt = false;
     let mut had_hex_notation: bool = false;
@@ -3118,7 +3133,7 @@ fn get_leading_gen(inp: &[u8], decimal_pt: u8) -> Range<usize> {
         }
 
         if c.is_ascii_digit() {
-            if c == b'0' && matches!(char_indices.peek(), Some((_, b'x' | b'X'))) {
+            if c == b'0' && matches!(trimmed.get(idx + 1), Some(b'x' | b'X')) {
                 had_hex_notation = true;
                 char_indices.next();
             }
@@ -3132,24 +3147,16 @@ fn get_leading_gen(inp: &[u8], decimal_pt: u8) -> Range<usize> {
         let is_decimal_e = (c == b'e' || c == b'E') && !had_hex_notation;
         let is_hex_e = (c == b'p' || c == b'P') && had_hex_notation;
         if (is_decimal_e || is_hex_e) && !had_e_notation {
-            // we can only consume the 'e' if what follow is either a digit, or a sign followed by a digit.
-            if let Some(&(_, &next_char)) = char_indices.peek() {
-                if (next_char == b'+' || next_char == b'-')
-                    && matches!(
-                        char_indices.peek_nth(1),
-                        Some((_, c)) if c.is_ascii_digit()
-                    )
-                {
-                    // Consume the sign. The following digits will be consumed by the main loop.
+            // An exponent requires at least one digit after the optional sign.
+            match &trimmed[idx + 1..] {
+                [b'+' | b'-', b'0'..=b'9', ..] => {
                     char_indices.next();
-                    had_e_notation = true;
-                    continue;
                 }
-                if next_char.is_ascii_digit() {
-                    had_e_notation = true;
-                    continue;
-                }
+                [b'0'..=b'9', ..] => {}
+                _ => return leading_whitespace_len..(leading_whitespace_len + idx),
             }
+            had_e_notation = true;
+            continue;
         }
         return leading_whitespace_len..(leading_whitespace_len + idx);
     }
@@ -3166,10 +3173,10 @@ pub enum GeneralBigDecimalParseResult {
     Infinity,
 }
 
-/// Parse the beginning string into a [`GeneralBigDecimalParseResult`].
-/// Using a [`GeneralBigDecimalParseResult`] instead of [`ExtendedBigDecimal`] is necessary to correctly order floats.
-#[inline(always)]
-fn general_bd_parse(a: &[u8], decimal_pt: u8) -> GeneralBigDecimalParseResult {
+/// Parse the leading number, retaining the ordering of special values for `-g`.
+fn parse_general_numeric(bytes: &[u8]) -> GeneralBigDecimalParseResult {
+    let decimal_pt = locale_decimal_pt();
+    let a = &bytes[get_leading_gen(bytes, decimal_pt)];
     let parsed_bytes = (decimal_pt != DECIMAL_PT).then(|| {
         a.iter()
             .map(|&b| if b == decimal_pt { DECIMAL_PT } else { b })

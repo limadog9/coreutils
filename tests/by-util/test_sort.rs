@@ -3142,6 +3142,40 @@ fn test_sort_general_numeric_extremes() {
         .stdout_is(output);
 }
 
+#[rstest]
+#[case::newline('\n', &["-g"])]
+#[case::nul('\0', &["-g", "-z"])]
+fn test_parallel_general_numeric_stable(#[case] sep: char, #[case] args: &[&str]) {
+    // Span several parallel jobs. Equal keys must retain their input order,
+    // including the last record, which has no terminator.
+    let mut input = String::new();
+    let mut ones = String::new();
+    let mut twos = String::new();
+    for i in 0..5000 {
+        let two = if i % 2 == 0 { "2e+0" } else { "0x1p+1" };
+        write!(input, "{two} {i}{sep}1 {i}{sep}").unwrap();
+        write!(ones, "1 {i}{sep}").unwrap();
+        write!(twos, "{two} {i}{sep}").unwrap();
+    }
+    input.push_str("1 last");
+    new_ucmd!()
+        .args(&["--parallel=4", "-s"])
+        .args(args)
+        .pipe_in(input)
+        .succeeds()
+        .stdout_is(format!("{ones}1 last{sep}{twos}"));
+}
+
+#[test]
+fn test_general_numeric_key_reverse_ties() {
+    // Reverse the numeric key only. Break ties in whole-line order.
+    new_ucmd!()
+        .arg("-k1.2gr")
+        .pipe_in("b2\na1\na2e+0\n")
+        .succeeds()
+        .stdout_is("a2e+0\nb2\na1\n");
+}
+
 #[test]
 fn test_g_float_locale_decimal_separator() {
     let Ok(locale_fr_utf8) = env::var("LOCALE_FR_UTF8") else {

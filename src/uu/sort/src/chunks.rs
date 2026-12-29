@@ -317,15 +317,8 @@ fn parse_lines<'a>(
     assert!(line_data.collation_key_ends.is_empty());
     token_buffer.clear();
     let mut estimated = (*line_count_hint).max(1);
-    let mut exact_line_count = None;
     if *line_count_hint == 0 || read.len() <= SMALL_CHUNK_BYTES {
-        let count = if read.is_empty() {
-            1
-        } else {
-            memchr_iter(separator, read).count() + 1
-        };
-        exact_line_count = Some(count);
-        estimated = count;
+        estimated = memchr_iter(separator, read).count() + 1;
     } else if estimated == 1 {
         const LINE_LEN_HINT: usize = 128;
         estimated = (read.len() / LINE_LEN_HINT).clamp(1, 1024);
@@ -349,21 +342,44 @@ fn parse_lines<'a>(
     if settings.precomputed.whole_line_numeric {
         line_data.line_num_floats.reserve(estimated);
     }
-    let mut start = 0usize;
-    let mut index = 0usize;
-    for sep_idx in memchr_iter(separator, read) {
-        let line = &read[start..sep_idx];
-        lines.push(Line::create(line, index, line_data, token_buffer, settings));
-        index += 1;
-        start = sep_idx + 1;
+    let mut start = 0;
+    let records = memchr_iter(separator, read)
+        .chain(std::iter::once(read.len()))
+        .map(|end| {
+            let line = &read[start..end];
+            start = end + 1;
+            line
+        })
+        .enumerate();
+    // With no fields to tokenize, each line can be parsed independently.
+    // Indexed collection keeps keys in input order and reuses the chunk's
+    // storage. Leave small chunks on the reader to avoid a pool round trip.
+    #[cfg(not(target_os = "wasi"))]
+    if let Some(selector) = settings.single_general_numeric()
+        && !selector.needs_tokens
+        && estimated >= 8192
+        && rayon::current_num_threads() > 1
+    {
+        use rayon::prelude::*;
+        lines.extend(records.map(|(index, line)| Line { line, index }));
+        lines
+            .par_iter()
+            .with_min_len(1024)
+            .map(|line| {
+                crate::parse_general_numeric(&line.line[selector.get_range(line.line, None)])
+            })
+            .collect_into_vec(&mut line_data.parsed_floats);
+        *line_count_hint = lines.len();
+        return;
     }
-    let line = &read[start..];
-    lines.push(Line::create(line, index, line_data, token_buffer, settings));
+    for (index, line) in records {
+        lines.push(Line::create(line, index, line_data, token_buffer, settings));
+    }
     #[cfg(feature = "i18n-collator")]
     if settings.precomputed.folded_keys_per_line > 0 {
         line_data.compute_folded_keys(lines, settings);
     }
-    *line_count_hint = exact_line_count.unwrap_or(index + 1);
+    *line_count_hint = lines.len();
 }
 
 /// Read from `file` into `buffer`.
