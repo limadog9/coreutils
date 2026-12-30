@@ -14,6 +14,29 @@ use uutests::util_name;
  */
 
 #[test]
+fn test_short_version() {
+    new_ucmd!()
+        .arg("-V")
+        .succeeds()
+        .stdout_only(format!("dir {}\n", uucore::crate_version!()));
+}
+
+#[test]
+fn test_posix_option_looking_operand_after_required_value() {
+    let scene = TestScenario::new(util_name!());
+    scene.fixtures.touch("file");
+    scene.fixtures.touch("--help");
+    for value in ["", "1"] {
+        scene
+            .ucmd()
+            .env("POSIXLY_CORRECT", value)
+            .args(&["--width", "80", "-d1", "file", "--help"])
+            .succeeds()
+            .stdout_only("--help\nfile\n");
+    }
+}
+
+#[test]
 fn test_dir() {
     new_ucmd!().succeeds();
 }

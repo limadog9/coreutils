@@ -116,11 +116,31 @@ fn check_parser_error_presentation(utility: &str, code: i32) {
                 assert!(result.stdout.is_empty());
                 let stderr = str::from_utf8(&result.stderr).unwrap();
                 assert!(stderr.contains(diagnostic), "{utility}: {stderr}");
-                assert!(stderr.contains(usage), "{utility}: {stderr}");
+                if matches!(utility, "ls" | "dir" | "vdir") {
+                    let file = if locale == "fr_FR.UTF-8" {
+                        "FICHIER"
+                    } else {
+                        "FILE"
+                    };
+                    let expected = format!("{usage} {utility} [OPTION]... [{file}]...");
+                    assert!(
+                        stderr.lines().any(|line| line == expected),
+                        "{utility}: {stderr}"
+                    );
+                } else {
+                    assert!(stderr.contains(usage), "{utility}: {stderr}");
+                }
                 assert!(!stderr.contains("parser-error-"), "{utility}: {stderr}");
                 assert_eq!(stderr.contains("\x1b["), color, "{utility}: {stderr}");
             }
         }
+    }
+}
+
+#[test]
+fn test_ls_parser_error_presentation() {
+    for utility in ["ls", "dir", "vdir"] {
+        check_parser_error_presentation(utility, 2);
     }
 }
 

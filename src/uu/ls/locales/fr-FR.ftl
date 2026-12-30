@@ -8,7 +8,7 @@ vdir-about = Liste le contenu des répertoires.
   Les arguments obligatoires pour les options longues le sont aussi pour les options courtes.
 ls-usage = ls [OPTION]... [FICHIER]...
 dir-usage = dir [OPTION]... [FICHIER]...
-vdir-usage = vdir [OPTION]... [FICHIER]...fv
+vdir-usage = vdir [OPTION]... [FICHIER]...
 ls-after-help = L'argument TIME_STYLE peut être full-iso, long-iso, iso, locale ou +FORMAT. FORMAT est interprété comme dans date. De plus, la variable d'environnement TIME_STYLE définit le style par défaut à utiliser.
 
 # Messages d'erreur
@@ -23,13 +23,18 @@ ls-error-cannot-access = impossible d'accéder à {$path} : {$error}
 ls-error-invalid-block-size = argument --block-size invalide {$size}
 ls-error-dired-and-zero-incompatible = --dired et --zero sont incompatibles
 ls-error-not-listing-already-listed = {$path} : ne liste pas un répertoire déjà listé
+ls-error-invalid-tab-size = taille de tabulation invalide : { $size }
+ls-error-invalid-time-format = format de date et d'heure invalide { $format }
+ls-time-style = style de date et d'heure
+ls-time-style-values =
+  { "  " }- [posix-]full-iso
+  { "  " }- [posix-]long-iso
+  { "  " }- [posix-]iso
+  { "  " }- [posix-]locale
+  { "  " }- +FORMAT (par ex. +%H:%M) pour un format de type 'date'
 ls-error-invalid-time-style = argument --time-style invalide {$style}
   Les valeurs possibles sont :
-    - [posix-]full-iso
-    - [posix-]long-iso
-    - [posix-]iso
-    - [posix-]locale
-    - +FORMAT (e.g., +%H:%M) pour un format de type 'date'
+  { ls-time-style-values }
 
   Pour plus d'informations, essayez --help
 
@@ -128,6 +133,7 @@ ls-help-full-time = comme -l --time-style=full-iso
 ls-help-context = afficher tout contexte de sécurité de chaque fichier
 ls-help-group-directories-first = grouper les répertoires avant les fichiers ; peut être augmenté avec
   une option --sort, mais toute utilisation de --sort=none (-U) désactive le groupement
+ls-invalid-env-tab-size = taille de tabulation invalide ignorée dans la variable d'environnement TABSIZE : {$size}
 ls-invalid-columns-width = ignorer la largeur invalide dans la variable d'environnement COLUMNS : {$width}
 ls-invalid-ignore-pattern = Motif invalide pour ignore : {$pattern}
 ls-invalid-hide-pattern = Motif invalide pour hide : {$pattern}
