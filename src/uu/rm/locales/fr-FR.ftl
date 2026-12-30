@@ -34,6 +34,7 @@ rm-help-progress = afficher une barre de progression. Note : cette fonctionnalit
 rm-progress-removing = Suppression
 
 # Messages d'erreur
+rm-error-preserve-root-argument = argument de --preserve-root non reconnu : { $value }
 rm-error-missing-operand = opérande manquant
   Essayez '{$util_name} --help' pour plus d'informations.
 rm-hint-dash-file = Essayez '{$util_name} ./{$path}' pour supprimer le fichier {$file}.

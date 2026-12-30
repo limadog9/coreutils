@@ -34,6 +34,7 @@ rm-help-progress = display a progress bar. Note: this feature is not supported b
 rm-progress-removing = Removing
 
 # Error messages
+rm-error-preserve-root-argument = unrecognized --preserve-root argument: { $value }
 rm-error-missing-operand = missing operand
   Try '{$util_name} --help' for more information.
 rm-hint-dash-file = Try '{$util_name} ./{$path}' to remove the file {$file}.

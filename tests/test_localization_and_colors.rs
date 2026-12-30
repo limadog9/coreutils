@@ -89,6 +89,11 @@ fn test_cat_parser_error_presentation() {
     check_parser_error_presentation("cat", 1);
 }
 
+#[test]
+fn test_rm_parser_error_presentation() {
+    check_parser_error_presentation("rm", 1);
+}
+
 fn check_parser_error_presentation(utility: &str, code: i32) {
     if get_all_enabled_utilities()
         .iter()
