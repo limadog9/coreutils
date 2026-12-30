@@ -29,13 +29,18 @@ use follow::Observer;
 use memchr::{memchr_iter, memrchr_iter};
 use paths::{FileExtTail, HeaderPrinter, Input, InputKind, stdout_writer};
 use read::ReadAvailable;
-use std::cmp::Ordering;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use rustix::io::Errno;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write, stdin, stdout};
+#[cfg(not(windows))]
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use uucore::display::Quotable;
 use uucore::error::{FromIo, UResult, USimpleError, set_exit_code};
 use uucore::fs::FileInformation;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use uucore::pipes::MAX_ROOTLESS_PIPE_SIZE;
 use uucore::{translate, translate_text};
 
 use uucore::{show, show_error};
@@ -86,22 +91,18 @@ fn uu_tail(settings: &Settings) -> UResult<()> {
         }
     }
 
-    if settings.follow.is_some() {
-        /*
-        POSIX specification regarding tail -f
-        If the input file is a regular file or if the file operand specifies a FIFO, do not
-        terminate after the last line of the input file has been copied, but read and copy
-        further bytes from the input file when they become available. If no file operand is
-        specified and standard input is a pipe or FIFO, the -f option shall be ignored. If
-        the input file is not a FIFO, pipe, or regular file, it is unspecified whether or
-        not the -f option shall be ignored.
-        */
-        if !settings.has_only_stdin() || settings.pid.is_some_and(|pid| pid != 0) {
-            follow::follow(observer, settings)?;
-        }
+    if will_follow(settings) {
+        follow::follow(observer, settings)?;
     }
 
     Ok(())
+}
+
+// With just stdin and no active --pid, tail ignores -f on a pipe or FIFO.
+// Only use the blocking splice loop if no follow loop needs to run.
+fn will_follow(settings: &Settings) -> bool {
+    settings.follow.is_some()
+        && (!settings.has_only_stdin() || settings.pid.is_some_and(|pid| pid != 0))
 }
 
 fn tail_file(
@@ -135,7 +136,6 @@ fn tail_file(
     // path, so the read moves the offset that the caller shares.
     #[cfg(unix)]
     let open_result = if input.is_stdin() {
-        use std::os::fd::AsFd;
         stdin().as_fd().try_clone_to_owned().map(File::from)
     } else {
         open_file(path, settings.use_nonblocking())
@@ -200,8 +200,7 @@ fn tail_file(
             Some(end) => end.saturating_sub(file.stream_position()?),
             None => u64::MAX,
         };
-        // Dropping this reader loses nothing: unbounded_tail reads to EOF or not at all.
-        unbounded_tail(&mut BufReader::new((&file).take(remaining)), settings)?;
+        unbounded_tail(&file, remaining, settings)?;
     }
     let reader = BufReader::new(file);
     if input.is_tailable() {
@@ -266,10 +265,7 @@ fn open_file(path: &Path, _nonblocking: bool) -> io::Result<File> {
 }
 
 /// Whether `file` is the file that standard output writes to.
-fn is_stdout<
-    #[cfg(not(windows))] F: std::os::fd::AsFd,
-    #[cfg(windows)] F: std::os::windows::io::AsRawHandle,
->(
+fn is_stdout<#[cfg(not(windows))] F: AsFd, #[cfg(windows)] F: std::os::windows::io::AsRawHandle>(
     file: &F,
 ) -> bool {
     matches!(
@@ -374,12 +370,31 @@ fn tail_stdin(
                 );
             }
         } else {
-            let mut reader = BufReader::new(stdin().take(limit));
-            unbounded_tail(&mut reader, settings)?;
+            unbounded_tail(stdin().lock(), limit, settings)?;
         }
     }
 
     Ok(())
+}
+
+/// Find the end of the requested line, or subtract a whole block's
+/// delimiters from the number left to skip.
+fn skip_lines(buf: &[u8], delimiter: u8, remaining: &mut u64) -> Option<usize> {
+    if *remaining == 1 {
+        return memchr::memchr(delimiter, buf).map(|pos| pos + 1);
+    }
+    // Count whole chunks, then visit individual delimiters only in the
+    // chunk containing the requested line.
+    for (i, chunk) in buf.chunks(chunks::BUFFER_SIZE).enumerate() {
+        let count = memchr_iter(delimiter, chunk).count() as u64;
+        if count >= *remaining {
+            return memchr_iter(delimiter, chunk)
+                .nth(*remaining as usize - 1)
+                .map(|pos| i * chunks::BUFFER_SIZE + pos + 1);
+        }
+        *remaining -= count;
+    }
+    None
 }
 
 /// Find the index after the given number of instances of a given byte.
@@ -431,33 +446,21 @@ fn tail_stdin(
 /// ```
 fn forwards_thru_file(
     reader: &mut impl Read,
-    num_delimiters: u64,
+    mut num_delimiters: u64,
     delimiter: u8,
 ) -> io::Result<usize> {
-    // If num_delimiters == 0, always return 0.
     if num_delimiters == 0 {
         return Ok(0);
     }
     // Use a 32K buffer.
     let mut buf = [0; 32 * 1024];
     let mut total = 0;
-    let mut count = 0;
-    // Iterate through the input, using `count` to record the number of times `delimiter`
-    // is seen. Once we find `num_delimiters` instances, return the offset of the byte
-    // immediately following that delimiter.
     loop {
         match reader.read(&mut buf) {
-            // Ok(0) => EoF before we found `num_delimiters` instance of `delimiter`.
-            // Return the total number of bytes read in that case.
             Ok(0) => return Ok(total),
             Ok(n) => {
-                // Use memchr_iter since it greatly improves search performance.
-                for offset in memchr_iter(delimiter, &buf[..n]) {
-                    count += 1;
-                    if count == num_delimiters {
-                        // Return offset of the byte after the `delimiter` instance.
-                        return Ok(total + offset + 1);
-                    }
+                if let Some(offset) = skip_lines(&buf[..n], delimiter, &mut num_delimiters) {
+                    return Ok(total + offset);
                 }
                 total += n;
             }
@@ -571,34 +574,14 @@ fn bounded_tail(file: &mut File, settings: &Settings, end: Option<u64>) -> UResu
     Ok(())
 }
 
-fn unbounded_tail<T: Read>(reader: &mut BufReader<T>, settings: &Settings) -> UResult<()> {
+fn tail_from_end(input: impl Read, settings: &Settings, capacity: usize) -> UResult<()> {
+    let mut reader = ReadAvailable::new(BufReader::with_capacity(capacity, input));
     let mut writer = BufWriter::new(stdout_writer());
-    let mut reader = ReadAvailable::new(reader);
     match &settings.mode {
         FilterMode::Lines(Signum::Negative(count), sep) => {
             let mut chunks = chunks::LinesChunkBuffer::new(*sep, *count);
             chunks.fill(&mut reader)?;
             chunks.write(&mut writer)?;
-        }
-        FilterMode::Lines(Signum::PlusZero | Signum::Positive(1), _)
-        | FilterMode::Bytes(Signum::PlusZero | Signum::Positive(1)) => {
-            io::copy(&mut reader, &mut writer)?;
-        }
-        FilterMode::Lines(Signum::Positive(count), sep) => {
-            let mut num_skip = *count - 1;
-            let mut chunk = chunks::LinesChunk::new(*sep);
-            while chunk.fill(&mut reader)?.is_some() {
-                let lines = chunk.get_lines() as u64;
-                if lines < num_skip {
-                    num_skip -= lines;
-                } else {
-                    break;
-                }
-            }
-            if chunk.has_data() {
-                chunk.write_lines(&mut writer, num_skip as usize)?;
-                io::copy(&mut reader, &mut writer)?;
-            }
         }
         FilterMode::Bytes(Signum::Negative(count)) => {
             let mut chunks = chunks::BytesChunkBuffer::new(*count);
@@ -610,38 +593,185 @@ fn unbounded_tail<T: Read>(reader: &mut BufReader<T>, settings: &Settings) -> UR
             chunks.fill(&mut reader)?;
             chunks.write(&mut writer)?;
         }
-        FilterMode::Bytes(Signum::Positive(count)) => {
-            let mut num_skip = *count - 1;
-            let mut chunk = chunks::BytesChunk::new();
-            loop {
-                let Some(bytes) = chunk.fill(&mut reader)? else {
-                    return Ok(());
-                };
-                let bytes: u64 = bytes as u64;
-                match bytes.cmp(&num_skip) {
-                    Ordering::Less => num_skip -= bytes,
-                    Ordering::Equal => {
-                        break;
-                    }
-                    Ordering::Greater => {
-                        writer.write_all(chunk.get_buffer_with(num_skip as usize))?;
-                        break;
-                    }
-                }
-            }
-
-            io::copy(&mut reader, &mut writer)?;
-        }
         _ => {}
     }
     writer.flush()?;
     Ok(())
 }
 
+fn unbounded_tail<
+    #[cfg(any(target_os = "linux", target_os = "android"))] R: Read + AsFd,
+    #[cfg(not(any(target_os = "linux", target_os = "android")))] R: Read,
+>(
+    input: R,
+    limit: u64,
+    settings: &Settings,
+) -> UResult<()> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let mut pipe = !will_follow(settings) && prepare_pipe(&input).unwrap_or(false);
+
+    let capacity = chunks::BLOCK_SIZE as usize;
+    // A short read buffer can discard part of a packet on mixed-mode pipes.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let capacity = if pipe {
+        MAX_ROOTLESS_PIPE_SIZE
+    } else {
+        capacity
+    };
+
+    let (mut skip, delimiter) = match settings.mode {
+        FilterMode::Lines(Signum::PlusZero, _) | FilterMode::Bytes(Signum::PlusZero) => (0, None),
+        FilterMode::Lines(Signum::Positive(n), sep) => (n - 1, Some(sep)),
+        FilterMode::Bytes(Signum::Positive(n)) => (n - 1, None),
+        _ => return tail_from_end(input.take(limit), settings, capacity),
+    };
+
+    let mut input = input.take(limit);
+    let mut stdout = stdout_writer();
+    stdout.flush()?;
+    #[cfg(unix)]
+    let mut writer = uucore::io::RawWriter(&stdout);
+    #[cfg(not(unix))]
+    let writer = &mut stdout;
+
+    // Start with a normal read even for +1. A full block drains any
+    // read-ahead in stdin's smaller buffer before we use its descriptor.
+    let mut buf = vec![0; capacity];
+    loop {
+        let n = match ReadAvailable::new(&mut input).read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let start = if skip == 0 {
+            0
+        } else if let Some(sep) = delimiter {
+            let Some(offset) = skip_lines(&buf[..n], sep, &mut skip) else {
+                continue;
+            };
+            skip = 0;
+            offset
+        } else {
+            let bytes = skip.min(n as u64);
+            skip -= bytes;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if pipe && skip != 0 {
+                // Both results include any bytes already discarded.
+                skip -= uucore::pipes::discard_n_bytes(input.get_ref(), skip)
+                    .unwrap_or_else(|done| done);
+                pipe = skip == 0;
+            }
+            bytes as usize
+        };
+        if start == n {
+            continue;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let pipe_out = std::mem::take(&mut pipe).then(|| prepare_pipe(&stdout));
+
+        writer.write_all(&buf[start..n])?;
+        writer.flush()?;
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(Ok(pipe_out)) = pipe_out {
+            // A splice loop may keep running indefinitely.
+            drop(buf);
+            if splice_remaining(input.get_ref(), &stdout, pipe_out)? {
+                return Ok(());
+            }
+            buf = vec![0; capacity];
+        }
+    }
+}
+
+/// Identify pipes and try to reduce wakeups on busy pipelines. Resizing
+/// may be denied by the kernel even when splice is available.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn prepare_pipe(fd: &impl AsFd) -> io::Result<bool> {
+    use rustix::pipe::{fcntl_getpipe_size, fcntl_setpipe_size};
+
+    let Ok(size) = fcntl_getpipe_size(fd) else {
+        // A sandbox may block the size query even on a pipe.
+        let st = rustix::fs::fstat(fd)?;
+        return Ok(rustix::fs::FileType::from_raw_mode(st.st_mode).is_fifo());
+    };
+    // A lower pipe-max-size can still allow a larger pipe. Linux
+    // rounds capacities up to powers of two.
+    let mut target = MAX_ROOTLESS_PIPE_SIZE;
+    while target > size && fcntl_setpipe_size(fd, target) == Err(Errno::PERM) {
+        target /= 2;
+    }
+    Ok(true)
+}
+
+/// Return false to continue with read/write at the current pipe position.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn splice_remaining(input: &impl AsFd, output: &impl AsFd, pipe_out: bool) -> io::Result<bool> {
+    use rustix::fs::{OFlags, fcntl_getfl};
+    use rustix::net::sockopt::set_socket_send_buffer_size;
+    use uucore::pipes::splice;
+
+    // An unsupported transfer can occur after earlier blocks succeeded.
+    fn transfer(src: &impl AsFd, dst: &impl AsFd, len: usize) -> io::Result<Option<usize>> {
+        match rustix::io::retry_on_intr(|| splice(src, dst, len)) {
+            Ok(n) => Ok(Some(n)),
+            Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP | Errno::PERM | Errno::AGAIN) => {
+                Ok(None)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    // A pipe-to-pipe splice can propagate packet boundaries, causing short
+    // downstream reads to discard data. Use a stream socket as a broker.
+    // This also avoids SIGPIPE when the reader closes just before EOF.
+    let broker = if pipe_out {
+        // Packet-mode output needs normal writes to create packets.
+        if fcntl_getfl(output).map_or(true, |flags| flags.contains(OFlags::DIRECT)) {
+            return Ok(false);
+        }
+        let Ok((reader, writer)) = std::os::unix::net::UnixStream::pair() else {
+            return Ok(false);
+        };
+        // Don't block waiting for ourselves to drain the socket.
+        if writer.set_nonblocking(true).is_err() {
+            return Ok(false);
+        }
+        // Linux doubles SO_SNDBUF. Aim for one full transfer.
+        let _ = set_socket_send_buffer_size(&writer, MAX_ROOTLESS_PIPE_SIZE / 2);
+        Some((reader, writer))
+    } else {
+        None
+    };
+    let dest = broker
+        .as_ref()
+        .map_or_else(|| output.as_fd(), |(_, w)| w.as_fd());
+    while let Some(mut pending) = transfer(input, &dest, MAX_ROOTLESS_PIPE_SIZE)? {
+        if pending == 0 {
+            return Ok(true);
+        }
+        let Some((reader, _)) = &broker else { continue };
+        while pending > 0 {
+            let Some(n @ 1..) = transfer(reader, output, pending)? else {
+                // The input has advanced past these bytes. Drain just the
+                // unwritten part before resuming reads from the original pipe.
+                io::copy(
+                    &mut reader.take(pending as u64),
+                    &mut uucore::io::RawWriter(output),
+                )?;
+                return Ok(false);
+            };
+            pending -= n;
+        }
+    }
+    Ok(false)
+}
+
 // Print the target section of the file
 // use zero-copy on Linux
 fn print_target_section<
-    #[cfg(any(target_os = "linux", target_os = "android"))] R: Read + rustix::fd::AsFd,
+    #[cfg(any(target_os = "linux", target_os = "android"))] R: Read + AsFd,
     #[cfg(not(any(target_os = "linux", target_os = "android")))] R: Read,
 >(
     file: &mut R,
@@ -689,6 +819,14 @@ mod tests {
         let mut reader = Cursor::new("a\nb\nc\nd\ne\n");
         let i = forwards_thru_file(&mut reader, 2, b'\n').unwrap();
         assert_eq!(i, 4);
+    }
+
+    #[test]
+    fn test_forwards_thru_file_across_blocks() {
+        let mut data = vec![b'\0'; 64 * 1024];
+        data.extend_from_slice(b"one\0two\0three");
+        let i = forwards_thru_file(&mut data.as_slice(), 64 * 1024 + 2, 0).unwrap();
+        assert_eq!(i, 64 * 1024 + 8);
     }
 
     #[test]
