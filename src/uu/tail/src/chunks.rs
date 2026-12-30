@@ -287,8 +287,19 @@ impl BytesChunkBuffer {
     pub fn fill(&mut self, reader: &mut impl BufRead) -> UResult<()> {
         let mut chunk = Box::new(BytesChunk::new());
 
-        // fill chunks with all bytes from reader and reuse already instantiated chunks if possible
-        while chunk.fill(reader)?.is_some() {
+        loop {
+            let n = reader.fill_buf()?.len();
+            if n == 0 {
+                break;
+            }
+            // Older bytes within this read cannot affect the result.
+            if n as u64 > self.num_print {
+                reader.consume(n - self.num_print as usize);
+                if self.num_print == 0 {
+                    continue;
+                }
+            }
+            chunk.fill(reader)?;
             self.bytes += chunk.bytes as u64;
             self.chunks.push_back(chunk);
 
@@ -564,19 +575,37 @@ impl LinesChunkBuffer {
     pub fn fill(&mut self, reader: &mut impl BufRead) -> UResult<()> {
         let mut chunk = Box::new(LinesChunk::new(self.delimiter));
 
-        while chunk.fill(reader)?.is_some() {
-            self.lines += chunk.lines as u64;
-            self.chunks.push_back(chunk);
-
-            let first = &self.chunks[0];
-            if self.lines - first.lines as u64 > self.num_print {
-                chunk = self.chunks.pop_front().unwrap();
-                self.lines -= chunk.lines as u64;
-            } else {
-                chunk = Box::new(LinesChunk::new(self.delimiter));
+        loop {
+            let data = reader.fill_buf()?;
+            if data.is_empty() {
+                break;
             }
-        }
+            let n = data.len();
+            let mut suffix = data;
+            // An extra delimiter is needed because the first record in
+            // the suffix may begin in the preceding chunk.
+            if n > BUFFER_SIZE && self.num_print < BUFFER_SIZE as u64 {
+                let last = &data[n - BUFFER_SIZE..];
+                if memchr::memchr_iter(self.delimiter, last).count() as u64 > self.num_print {
+                    suffix = last;
+                }
+            }
+            while !suffix.is_empty() {
+                chunk.fill(&mut suffix)?;
+                self.lines += chunk.lines as u64;
+                self.chunks.push_back(chunk);
 
+                let first = &self.chunks[0];
+                if self.lines - first.lines as u64 > self.num_print {
+                    chunk = self.chunks.pop_front().unwrap();
+                    self.lines -= chunk.lines as u64;
+                } else {
+                    chunk = Box::new(LinesChunk::new(self.delimiter));
+                }
+            }
+
+            reader.consume(n);
+        }
         if self.chunks.is_empty() {
             // chunks is empty when a file is empty so quitting early here
             return Ok(());
@@ -625,7 +654,7 @@ impl LinesChunkBuffer {
 
 #[cfg(test)]
 mod tests {
-    use crate::chunks::{BUFFER_SIZE, BytesChunk, BytesChunkBuffer};
+    use crate::chunks::{BUFFER_SIZE, BytesChunk, BytesChunkBuffer, LinesChunkBuffer};
     use std::collections::VecDeque;
     use std::io::{BufReader, Read};
 
@@ -646,6 +675,25 @@ mod tests {
                 self.segments.push_front(segment.split_off(n));
             }
             Ok(n)
+        }
+    }
+
+    #[test]
+    fn last_lines_can_start_before_the_final_chunk() {
+        let mut data = vec![b'x'; BUFFER_SIZE * 3];
+        data[0] = 0;
+        data[2 * BUFFER_SIZE + 1] = 0;
+        data[3 * BUFFER_SIZE - 1] = 0;
+
+        // Exactly two delimiters in the last chunk. The first line starts
+        // much earlier. A third delimiter makes the prefix dispensable.
+        for start in [1, 2 * BUFFER_SIZE + 2] {
+            let mut chunks = LinesChunkBuffer::new(0, 2);
+            chunks.fill(&mut &data[..]).unwrap();
+            let mut output = Vec::new();
+            chunks.write(&mut output).unwrap();
+            assert_eq!(output, &data[start..]);
+            data[3 * BUFFER_SIZE - 2] = 0;
         }
     }
 
