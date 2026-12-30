@@ -77,6 +77,66 @@ const INVALID_UTF8: u8 = 0x80;
 #[cfg(windows)]
 const INVALID_UTF16: u16 = 0xD800;
 
+#[uutests::wasi_ignore(NoPipeSignalSupport)]
+#[rstest]
+#[case(&["-n", "+2"], b"header\n")]
+#[case(&["-f", "-n", "+2"], b"header\n")]
+#[case(&["-z", "-n", "+2"], b"header\0")]
+#[case(&["-c", "+8"], b"header:")]
+#[case(&["-z", "-n", "+65539"], &vec![0; 65538])]
+#[case(&["-c", "+131080"], &vec![0xff; 128 * 1024 + 7])]
+fn test_from_start_streams_before_eof(#[case] args: &[&str], #[case] prefix: &[u8]) {
+    let mut child = new_ucmd!()
+        .args(args)
+        .set_stdin(Stdio::piped())
+        .run_no_wait();
+    child.write_in([prefix, b"first"].concat());
+    wait_for_output(&mut child, "first", "");
+    child.write_in("\0second\nlast");
+    wait_for_output(&mut child, "first\0second\nlast", "");
+    child.wait().unwrap().success().no_output();
+}
+
+#[cfg(unix)]
+#[test]
+fn test_stream_at_eof_does_not_write_to_closed_pipe() {
+    let mut child = new_ucmd!()
+        .args(&["-n", "+2"])
+        .set_stdin(Stdio::piped())
+        .set_stdout(Stdio::piped())
+        .run_no_wait();
+    child.close_stdout().write_in("only line\n");
+    child.wait().unwrap().success().no_output();
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn test_stream_packet_pipe_to_byte_stream() {
+    use rustix::pipe::{PipeFlags, pipe_with};
+    use std::io::Read;
+
+    let (input, sender) = pipe_with(PipeFlags::DIRECT | PipeFlags::CLOEXEC).unwrap();
+    let mut sender = File::from(sender);
+    let (mut reader, output) = std::io::pipe().unwrap();
+    let child = new_ucmd!()
+        .args(&["-c", "+0"])
+        .set_stdin(input)
+        .set_stdout(output)
+        .run_no_wait();
+
+    sender.write_all(b"ab").unwrap();
+    sender.write_all(b"cd").unwrap();
+    drop(sender);
+    child.wait().unwrap().success();
+
+    // If splice preserved the input's packet flag, reading 'c' discards 'd'.
+    for byte in b"abcd" {
+        let mut buf = [0];
+        reader.read_exact(&mut buf).unwrap();
+        assert_eq!(buf[0], *byte);
+    }
+}
+
 #[test]
 fn test_invalid_arg() {
     new_ucmd!().arg("--definitely-invalid").fails_with_code(1);
