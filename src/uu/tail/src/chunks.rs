@@ -218,6 +218,14 @@ impl BytesChunk {
 
         Ok(Some(self.bytes))
     }
+
+    /// Pack short reads together instead of reserving a chunk for each one.
+    fn append(&mut self, data: &[u8]) -> usize {
+        let n = (BUFFER_SIZE - self.bytes).min(data.len());
+        self.buffer[self.bytes..self.bytes + n].copy_from_slice(&data[..n]);
+        self.bytes += n;
+        n
+    }
 }
 
 /// An abstraction layer on top of [`BytesChunk`] mainly to simplify filling only the needed amount
@@ -286,36 +294,49 @@ impl BytesChunkBuffer {
     /// ```
     pub fn fill(&mut self, reader: &mut impl BufRead) -> UResult<()> {
         let mut chunk = Box::new(BytesChunk::new());
-
-        // fill chunks with all bytes from reader and reuse already instantiated chunks if possible
-        while chunk.fill(reader)?.is_some() {
-            self.bytes += chunk.bytes as u64;
-            self.chunks.push_back(chunk);
-
-            // Chunks can hold anything from 1 to BUFFER_SIZE bytes (a pipe may return short
-            // reads), so a single new chunk can make more than one old chunk superfluous.
-            let mut reusable = None;
-            while self.bytes - self.chunks[0].bytes as u64 > self.num_print {
-                let old = self.chunks.pop_front().unwrap();
-                self.bytes -= old.bytes as u64;
-                reusable = Some(old);
+        loop {
+            let data = reader.fill_buf()?;
+            let n = data.len();
+            if n == 0 {
+                break;
             }
-            chunk = reusable.unwrap_or_else(|| Box::new(BytesChunk::new()));
+            let keep = self.num_print.min(n as u64) as usize;
+            if n > keep {
+                // This read alone supplies the entire requested suffix.
+                chunk.bytes = 0;
+            }
+            let used = chunk.append(&data[n - keep..]);
+            reader.consume(n - keep + used);
+            if chunk.bytes == BUFFER_SIZE {
+                chunk = self
+                    .push(chunk)
+                    .unwrap_or_else(|| Box::new(BytesChunk::new()));
+                chunk.bytes = 0;
+            }
+        }
+        if chunk.has_data() {
+            self.push(chunk);
         }
 
-        let Some(chunk) = self.chunks.pop_front() else {
-            // quit if there are no chunks for example in case the pipe was empty
-            return Ok(());
-        };
-
-        // calculate the offset in the first chunk and put the calculated chunk as first element in
-        // the self.chunks collection. The calculated offset must be in the range 0 to BUFFER_SIZE
-        // and is therefore safely convertible to a usize without losses.
-        let offset = self.bytes.saturating_sub(self.num_print) as usize;
-        self.chunks
-            .push_front(Box::new(BytesChunk::from_chunk(&chunk, offset)));
-
+        if self.bytes > self.num_print {
+            let offset = (self.bytes - self.num_print) as usize;
+            let first = &mut self.chunks[0];
+            **first = BytesChunk::from_chunk(first, offset);
+            self.bytes = self.num_print;
+        }
         Ok(())
+    }
+
+    fn push(&mut self, chunk: Box<BytesChunk>) -> Option<Box<BytesChunk>> {
+        self.bytes += chunk.bytes as u64;
+        self.chunks.push_back(chunk);
+        let mut spare = None;
+        while self.bytes - self.chunks[0].bytes as u64 >= self.num_print {
+            let old = self.chunks.pop_front().unwrap();
+            self.bytes -= old.bytes as u64;
+            spare = Some(old);
+        }
+        spare
     }
 
     pub fn write(&self, writer: &mut impl Write) -> UResult<()> {
@@ -556,63 +577,68 @@ impl LinesChunkBuffer {
         }
     }
 
-    /// Fills this buffer with chunks and consumes the reader completely. This method ensures that
-    /// there are exactly as many chunks as needed to match `self.num_print` lines, so there are
-    /// in sum exactly `self.num_print` lines stored in all chunks. The method returns an iterator
-    /// over these chunks. If there are no chunks, for example because the piped stdin contained no
-    /// lines, or `num_print = 0` then `iterator.next` will return None.
+    /// Retain enough chunks to reconstruct the last requested records.
     pub fn fill(&mut self, reader: &mut impl BufRead) -> UResult<()> {
-        let mut chunk = Box::new(LinesChunk::new(self.delimiter));
-
-        while chunk.fill(reader)?.is_some() {
-            self.lines += chunk.lines as u64;
-            self.chunks.push_back(chunk);
-
-            let first = &self.chunks[0];
-            if self.lines - first.lines as u64 > self.num_print {
-                chunk = self.chunks.pop_front().unwrap();
-                self.lines -= chunk.lines as u64;
-            } else {
-                chunk = Box::new(LinesChunk::new(self.delimiter));
+        let mut pending = Box::new(LinesChunk::new(self.delimiter));
+        loop {
+            let data = reader.fill_buf()?;
+            let n = data.len();
+            if n == 0 {
+                break;
             }
-        }
-
-        if self.chunks.is_empty() {
-            // chunks is empty when a file is empty so quitting early here
-            return Ok(());
-        }
-
-        let length = &self.chunks.len();
-        let last = &mut self.chunks[length - 1];
-        if !last.get_buffer().ends_with(&[self.delimiter]) {
-            last.lines += 1;
-            self.lines += 1;
-        }
-
-        // skip unnecessary chunks and save the first chunk which may hold some lines we have to
-        // print
-        let chunk = loop {
-            // it's safe to call unwrap here because there is at least one chunk and sorting out
-            // more chunks than exist shouldn't be possible.
-            let chunk = self.chunks.pop_front().unwrap();
-
-            // skip is true as long there are enough lines left in the other stored chunks.
-            let skip = self.lines - chunk.lines as u64 > self.num_print;
-            if skip {
-                self.lines -= chunk.lines as u64;
-            } else {
-                break chunk;
+            let mut suffix = data;
+            if n > BUFFER_SIZE && self.num_print < BUFFER_SIZE as u64 {
+                let last = &data[n - BUFFER_SIZE..];
+                // With only N delimiters the first record could start earlier.
+                if memchr::memchr_iter(self.delimiter, last).count() as u64 > self.num_print {
+                    self.chunks.clear();
+                    self.lines = 0;
+                    pending.chunk.bytes = 0;
+                    suffix = last;
+                }
             }
-        };
+            while !suffix.is_empty() {
+                if pending.chunk.bytes == BUFFER_SIZE {
+                    pending.lines = pending.count_lines();
+                    pending = self
+                        .push(pending)
+                        .unwrap_or_else(|| Box::new(LinesChunk::new(self.delimiter)));
+                    pending.chunk.bytes = 0;
+                }
+                let used = pending.chunk.append(suffix);
+                suffix = &suffix[used..];
+            }
+            reader.consume(n);
+        }
 
-        // Calculate the number of lines to skip in the current chunk. The calculated value must be
-        // in the range 0 to BUFFER_SIZE and is therefore safely convertible to a usize without
-        // losses.
-        let skip_lines = self.lines.saturating_sub(self.num_print) as usize;
-        let chunk = LinesChunk::from_chunk(&chunk, skip_lines);
-        self.chunks.push_front(Box::new(chunk));
-
+        // The last chunk stays pending until the next read or EOF.
+        if pending.has_data() {
+            pending.lines = pending.count_lines();
+            if !pending.get_buffer().ends_with(&[self.delimiter]) {
+                pending.lines += 1;
+            }
+            self.push(pending);
+        }
+        if self.lines > self.num_print {
+            let skip = (self.lines - self.num_print) as usize;
+            let first = &mut self.chunks[0];
+            **first = LinesChunk::from_chunk(first, skip);
+            self.lines = self.num_print;
+        }
         Ok(())
+    }
+
+    fn push(&mut self, chunk: Box<LinesChunk>) -> Option<Box<LinesChunk>> {
+        self.lines += chunk.lines as u64;
+        self.chunks.push_back(chunk);
+        // A single chunk can displace many chunks of an earlier long line.
+        let mut spare = None;
+        while self.lines - self.chunks[0].lines as u64 > self.num_print {
+            let old = self.chunks.pop_front().unwrap();
+            self.lines -= old.lines as u64;
+            spare = Some(old);
+        }
+        spare
     }
 
     pub fn write(&self, mut writer: impl Write) -> UResult<()> {
@@ -625,7 +651,7 @@ impl LinesChunkBuffer {
 
 #[cfg(test)]
 mod tests {
-    use crate::chunks::{BUFFER_SIZE, BytesChunk, BytesChunkBuffer};
+    use crate::chunks::{BUFFER_SIZE, BytesChunk, BytesChunkBuffer, LinesChunkBuffer};
     use std::collections::VecDeque;
     use std::io::{BufReader, Read};
 
@@ -646,6 +672,48 @@ mod tests {
                 self.segments.push_front(segment.split_off(n));
             }
             Ok(n)
+        }
+    }
+
+    #[test]
+    fn short_reads_share_storage() {
+        let data = vec![b'x'; BUFFER_SIZE + 1];
+        let reader = || {
+            BufReader::new(SegmentedReader {
+                segments: data.chunks(31).map(<[u8]>::to_vec).collect(),
+            })
+        };
+        let mut bytes = BytesChunkBuffer::new(data.len() as u64);
+        bytes.fill(&mut reader()).unwrap();
+        assert_eq!(bytes.chunks.len(), 2);
+        let mut output = Vec::new();
+        bytes.write(&mut output).unwrap();
+        assert_eq!(output, data);
+
+        let mut lines = LinesChunkBuffer::new(b'\n', 1);
+        lines.fill(&mut reader()).unwrap();
+        assert_eq!(lines.chunks.len(), 2);
+        output.clear();
+        lines.write(&mut output).unwrap();
+        assert_eq!(output, data);
+    }
+
+    #[test]
+    fn last_lines_can_start_before_the_final_chunk() {
+        let mut data = vec![b'x'; BUFFER_SIZE * 3];
+        data[0] = 0;
+        data[2 * BUFFER_SIZE + 1] = 0;
+        data[3 * BUFFER_SIZE - 1] = 0;
+
+        // Exactly two delimiters in the last chunk. The first line starts
+        // much earlier. A third delimiter makes the prefix dispensable.
+        for start in [1, 2 * BUFFER_SIZE + 2] {
+            let mut chunks = LinesChunkBuffer::new(0, 2);
+            chunks.fill(&mut &data[..]).unwrap();
+            let mut output = Vec::new();
+            chunks.write(&mut output).unwrap();
+            assert_eq!(output, &data[start..]);
+            data[3 * BUFFER_SIZE - 2] = 0;
         }
     }
 
