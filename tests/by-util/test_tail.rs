@@ -76,6 +76,51 @@ const INVALID_UTF8: u8 = 0x80;
 #[cfg(windows)]
 const INVALID_UTF16: u16 = 0xD800;
 
+#[uutests::wasi_ignore(NoPipeSignalSupport)]
+#[rstest]
+#[case(&["-n", "+2"], "header\n")]
+#[case(&["-f", "-n", "+2"], "header\n")]
+#[case(&["-z", "-n", "+2"], "header\0")]
+#[case(&["-c", "+8"], "header:")]
+fn test_from_start_streams_before_eof(#[case] args: &[&str], #[case] prefix: &str) {
+    let mut child = new_ucmd!()
+        .args(args)
+        .set_stdin(Stdio::piped())
+        .run_no_wait();
+
+    // The first read includes both the prefix and part of the output.
+    child.write_in(format!("{prefix}first"));
+    wait_for_output(&mut child, "first", "");
+    child.write_in("second");
+    wait_for_output(&mut child, "firstsecond", "");
+    child.wait().unwrap().success().no_output();
+}
+
+#[cfg(unix)]
+#[test]
+fn test_stream_at_eof_does_not_write_to_closed_pipe() {
+    let mut child = new_ucmd!()
+        .args(&["-n", "+2"])
+        .set_stdin(Stdio::piped())
+        .set_stdout(Stdio::piped())
+        .run_no_wait();
+    child.close_stdout();
+    child.write_in("only line\n");
+    child.wait().unwrap().success().no_output();
+}
+
+#[test]
+fn test_stream_skip_large_byte_prefix() {
+    let prefix = 128 * 1024 + 7;
+    let mut input = vec![0xff; prefix];
+    input.extend_from_slice(b"\0first\nlast");
+    new_ucmd!()
+        .args(&["-c", &format!("+{}", prefix + 1)])
+        .pipe_in(input)
+        .succeeds()
+        .stdout_only_bytes(b"\0first\nlast");
+}
+
 #[test]
 fn test_invalid_arg() {
     new_ucmd!().arg("--definitely-invalid").fails_with_code(1);
