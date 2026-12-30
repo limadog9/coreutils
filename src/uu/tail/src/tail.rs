@@ -29,7 +29,6 @@ use follow::Observer;
 use memchr::{memchr_iter, memrchr_iter};
 use paths::{FileExtTail, HeaderPrinter, Input, InputKind, stdout_writer};
 use read::ReadAvailable;
-use std::cmp::Ordering;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write, stdin, stdout};
 use std::path::{Path, PathBuf};
@@ -201,7 +200,7 @@ fn tail_file(
             None => u64::MAX,
         };
         // Dropping this reader loses nothing: unbounded_tail reads to EOF or not at all.
-        unbounded_tail(&mut BufReader::new((&file).take(remaining)), settings)?;
+        unbounded_tail(&file, remaining, settings)?;
     }
     let reader = BufReader::new(file);
     if input.is_tailable() {
@@ -374,8 +373,7 @@ fn tail_stdin(
                 );
             }
         } else {
-            let mut reader = BufReader::new(stdin().take(limit));
-            unbounded_tail(&mut reader, settings)?;
+            unbounded_tail(stdin().lock(), limit, settings)?;
         }
     }
 
@@ -571,66 +569,179 @@ fn bounded_tail(file: &mut File, settings: &Settings, end: Option<u64>) -> UResu
     Ok(())
 }
 
-fn unbounded_tail<T: Read>(reader: &mut BufReader<T>, settings: &Settings) -> UResult<()> {
+fn unbounded_tail<
+    #[cfg(any(target_os = "linux", target_os = "android"))] R: Read + rustix::fd::AsFd,
+    #[cfg(not(any(target_os = "linux", target_os = "android")))] R: Read,
+>(
+    input: R,
+    limit: u64,
+    settings: &Settings,
+) -> UResult<()> {
+    let (mut skip, delimiter) = match settings.mode {
+        FilterMode::Lines(Signum::PlusZero, _) | FilterMode::Bytes(Signum::PlusZero) => (0, None),
+        FilterMode::Lines(Signum::Positive(n), sep) => (n - 1, Some(sep)),
+        FilterMode::Bytes(Signum::Positive(n)) => (n - 1, None),
+        _ => return tail_from_end(input.take(limit), settings),
+    };
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let mut pipe = settings.follow.is_none() && prepare_pipe(&input).unwrap_or(false);
+
+    let mut input = input.take(limit);
+    let mut writer = stdout_writer();
+    writer.flush()?;
+    // Start with a normal read even for +1. A full block drains any
+    // read-ahead in stdin's smaller buffer before we use its descriptor.
+    let mut buf = vec![0; chunks::BLOCK_SIZE as usize];
+    loop {
+        let n = match ReadAvailable::new(&mut input).read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let start = if skip == 0 {
+            0
+        } else if let Some(sep) = delimiter {
+            let lines = memchr_iter(sep, &buf[..n]).count() as u64;
+            if lines < skip {
+                skip -= lines;
+                continue;
+            }
+            let offset = memchr_iter(sep, &buf[..n]).nth(skip as usize - 1);
+            skip = 0;
+            offset.map_or(n, |i| i + 1)
+        } else {
+            let bytes = skip.min(n as u64);
+            skip -= bytes;
+            bytes as usize
+        };
+        if start == n {
+            // Do not probe stdout until we know there is something to write.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if pipe && skip != 0 {
+                // Only a byte offset can remain here. Both results report
+                // how much was discarded, even on partial failure.
+                skip -= uucore::pipes::discard_n_bytes(input.get_ref(), skip)
+                    .unwrap_or_else(|done| done);
+                pipe = skip == 0;
+            }
+            continue;
+        }
+
+        // Emit the suffix before the next blocking read or a direct transfer.
+        #[cfg(unix)]
+        uucore::io::RawWriter(&writer).write_all(&buf[start..n])?;
+        #[cfg(not(unix))]
+        {
+            writer.write_all(&buf[start..n])?;
+            writer.flush()?;
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if pipe {
+            pipe = false;
+            if splice_remaining(input.get_ref(), &writer)? {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Identify pipes and try to reduce wakeups on busy pipelines. Resizing
+/// may be denied by the kernel even when splice is available.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn prepare_pipe(fd: &impl rustix::fd::AsFd) -> io::Result<bool> {
+    use rustix::pipe::{fcntl_getpipe_size, fcntl_setpipe_size};
+    use uucore::pipes::MAX_ROOTLESS_PIPE_SIZE;
+
+    let st = rustix::fs::fstat(fd)?;
+    if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_fifo() {
+        return Ok(false);
+    }
+    if fcntl_getpipe_size(fd).is_ok_and(|size| size < MAX_ROOTLESS_PIPE_SIZE) {
+        let _ = fcntl_setpipe_size(fd, MAX_ROOTLESS_PIPE_SIZE);
+    }
+    Ok(true)
+}
+
+/// Return false to continue with read/write at the current pipe position.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn splice_remaining(
+    input: &impl rustix::fd::AsFd,
+    output: &impl rustix::fd::AsFd,
+) -> io::Result<bool> {
+    use rustix::fd::AsFd as _;
+    use rustix::io::{Errno, retry_on_intr};
+    use uucore::pipes::{MAX_ROOTLESS_PIPE_SIZE, pipe, splice};
+
+    // An unsupported transfer can occur after earlier blocks succeeded.
+    fn transfer(
+        src: &impl rustix::fd::AsFd,
+        dst: &impl rustix::fd::AsFd,
+        len: usize,
+    ) -> io::Result<Option<usize>> {
+        match retry_on_intr(|| splice(src, dst, len)) {
+            Ok(n) => Ok(Some(n)),
+            Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP | Errno::PERM | Errno::AGAIN) => {
+                Ok(None)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    // Direct pipe-to-pipe splice can raise SIGPIPE even at EOF. Stage
+    // pipe output so that we only touch stdout when there is data.
+    let broker = if prepare_pipe(output)? {
+        let Ok(pair) = pipe::<false>() else {
+            return Ok(false);
+        };
+        Some(pair)
+    } else {
+        None
+    };
+    let dest = broker
+        .as_ref()
+        .map_or_else(|| output.as_fd(), |(_, w)| w.as_fd());
+    while let Some(mut pending) = transfer(input, &dest, MAX_ROOTLESS_PIPE_SIZE)? {
+        if pending == 0 {
+            return Ok(true);
+        }
+        let Some((reader, _)) = &broker else { continue };
+        while pending > 0 {
+            let Some(n @ 1..) = transfer(reader, output, pending)? else {
+                // The input has advanced past these bytes. Drain just the
+                // unwritten part before resuming reads from the original pipe.
+                io::copy(
+                    &mut reader.take(pending as u64),
+                    &mut uucore::io::RawWriter(output),
+                )?;
+                return Ok(false);
+            };
+            pending -= n;
+        }
+    }
+    Ok(false)
+}
+
+fn tail_from_end(input: impl Read, settings: &Settings) -> UResult<()> {
+    let mut reader = ReadAvailable::new(BufReader::new(input));
     let mut writer = BufWriter::new(stdout_writer());
-    let mut reader = ReadAvailable::new(reader);
-    match &settings.mode {
+    match settings.mode {
         FilterMode::Lines(Signum::Negative(count), sep) => {
-            let mut chunks = chunks::LinesChunkBuffer::new(*sep, *count);
+            let mut chunks = chunks::LinesChunkBuffer::new(sep, count);
             chunks.fill(&mut reader)?;
             chunks.write(&mut writer)?;
         }
-        FilterMode::Lines(Signum::PlusZero | Signum::Positive(1), _)
-        | FilterMode::Bytes(Signum::PlusZero | Signum::Positive(1)) => {
-            io::copy(&mut reader, &mut writer)?;
-        }
-        FilterMode::Lines(Signum::Positive(count), sep) => {
-            let mut num_skip = *count - 1;
-            let mut chunk = chunks::LinesChunk::new(*sep);
-            while chunk.fill(&mut reader)?.is_some() {
-                let lines = chunk.get_lines() as u64;
-                if lines < num_skip {
-                    num_skip -= lines;
-                } else {
-                    break;
-                }
-            }
-            if chunk.has_data() {
-                chunk.write_lines(&mut writer, num_skip as usize)?;
-                io::copy(&mut reader, &mut writer)?;
-            }
-        }
         FilterMode::Bytes(Signum::Negative(count)) => {
-            let mut chunks = chunks::BytesChunkBuffer::new(*count);
+            let mut chunks = chunks::BytesChunkBuffer::new(count);
             chunks.fill(&mut reader)?;
             chunks.write(&mut writer)?;
         }
         FilterMode::Lines(Signum::MinusZero, sep) => {
-            let mut chunks = chunks::LinesChunkBuffer::new(*sep, 0);
+            let mut chunks = chunks::LinesChunkBuffer::new(sep, 0);
             chunks.fill(&mut reader)?;
             chunks.write(&mut writer)?;
-        }
-        FilterMode::Bytes(Signum::Positive(count)) => {
-            let mut num_skip = *count - 1;
-            let mut chunk = chunks::BytesChunk::new();
-            loop {
-                let Some(bytes) = chunk.fill(&mut reader)? else {
-                    return Ok(());
-                };
-                let bytes: u64 = bytes as u64;
-                match bytes.cmp(&num_skip) {
-                    Ordering::Less => num_skip -= bytes,
-                    Ordering::Equal => {
-                        break;
-                    }
-                    Ordering::Greater => {
-                        writer.write_all(chunk.get_buffer_with(num_skip as usize))?;
-                        break;
-                    }
-                }
-            }
-
-            io::copy(&mut reader, &mut writer)?;
         }
         _ => {}
     }
