@@ -5,28 +5,31 @@
 
 // spell-checker:ignore lseek
 
-use rustix::fs::{OFlags, SeekFrom, fcntl_getfl};
+use crate::{CatError, CatResult};
+use rustix::fs::{FileType, OFlags, SeekFrom, fcntl_getfl};
 use std::os::fd::AsFd;
 use uucore::fs::FileInformation;
+
+/// Reject unsafe overwrites and reuse the file types for the copy operation.
+pub fn check_io(input: &impl AsFd, output: &impl AsFd) -> CatResult<Option<(FileType, FileType)>> {
+    let Ok(input_info) = FileInformation::from_file(input) else {
+        return Ok(None);
+    };
+    let Ok(output_info) = FileInformation::from_file(output) else {
+        return Ok(None);
+    };
+    if input_info == output_info && !safe_offsets(input, output, output_info.file_size()) {
+        return Err(CatError::OutputIsInput);
+    }
+    Ok(Some((input_info.file_type(), output_info.file_type())))
+}
 
 /// An unsafe overwrite occurs when the same nonempty file is used as both stdin and stdout,
 /// and the file offset of stdin is positioned earlier than that of stdout.
 /// In this scenario, bytes read from stdin are written to a later part of the file
 /// via stdout, which can then be read again by stdin and written again by stdout,
 /// causing an infinite loop and potential file corruption.
-pub fn is_safe_overwrite<I: AsFd, O: AsFd>(input: &I, output: &O) -> bool {
-    // `FileInformation::from_file` returns an error if the file descriptor is closed, invalid,
-    // or refers to a non-regular file (e.g., socket, pipe, or special device).
-    let Ok(input_info) = FileInformation::from_file(input) else {
-        return true;
-    };
-    let Ok(output_info) = FileInformation::from_file(output) else {
-        return true;
-    };
-    if input_info != output_info {
-        return true;
-    }
-    let file_size = output_info.file_size();
+fn safe_offsets(input: &impl AsFd, output: &impl AsFd, file_size: u64) -> bool {
     if file_size == 0 {
         return true;
     }
@@ -54,9 +57,10 @@ fn is_appending<F: AsFd>(file: &F) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::platform::unix::{is_appending, is_safe_overwrite};
+    use super::{check_io, is_appending};
     use std::fs::OpenOptions;
     use std::io::{Seek, SeekFrom, Write};
+    use std::os::fd::AsFd;
     use tempfile::NamedTempFile;
 
     #[test]
@@ -72,6 +76,10 @@ mod tests {
 
         let append_file = OpenOptions::new().append(true).open(&temp_file).unwrap();
         assert!(is_appending(&append_file));
+    }
+
+    fn is_safe_overwrite(input: &impl AsFd, output: &impl AsFd) -> bool {
+        check_io(input, output).is_ok()
     }
 
     #[test]

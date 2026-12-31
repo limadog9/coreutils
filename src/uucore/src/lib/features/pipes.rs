@@ -6,6 +6,7 @@
 //! Zero-copy-related functions.
 
 use crate::io::{RawReader, RawWriter, ReadWriteError};
+use rustix::fs::{self, FileType};
 use rustix::pipe::{SpliceFlags, fcntl_setpipe_size};
 use std::cell::Cell;
 use std::io::{PipeReader, PipeWriter, Read, Write};
@@ -85,6 +86,35 @@ pub fn drain_pipe(pipe: &PipeReader, dest: &impl AsFd, len: usize) -> PipeRes {
     Ok(Ok(()))
 }
 
+fn is_pipeline_input(input: FileType) -> bool {
+    matches!(input, FileType::Fifo | FileType::Socket)
+}
+
+/// Linux splice can race with writers sharing a regular file's output offset.
+fn can_splice_to_stdout(input: FileType, output: FileType) -> bool {
+    !(output.is_file() && is_pipeline_input(input))
+}
+
+/// Use the caller's file types when available. Only inspect the output
+/// if the input might be a shell pipeline.
+fn check_stdout(
+    input: &impl AsFd,
+    output: &impl AsFd,
+    types: Option<(FileType, FileType)>,
+) -> bool {
+    if let Some((src, dst)) = types {
+        return can_splice_to_stdout(src, dst);
+    }
+    let Ok(st) = fs::fstat(input) else {
+        return false;
+    };
+    let src = FileType::from_raw_mode(st.st_mode);
+    if !is_pipeline_input(src) {
+        return true;
+    }
+    fs::fstat(output).is_ok_and(|st| can_splice_to_stdout(src, FileType::from_raw_mode(st.st_mode)))
+}
+
 /// force-splice source to dest even both of them are not pipe via broker pipe
 ///
 /// throughput is better than direct splice for the case one of in/output is pipe by unknown reason
@@ -93,25 +123,14 @@ pub fn drain_pipe(pipe: &PipeReader, dest: &impl AsFd, len: usize) -> PipeRes {
 pub fn splice_unbounded_auto<const DEST_IS_STDOUT: bool>(
     source: &impl AsFd,
     dest: &mut impl AsFd,
+    types: Option<(FileType, FileType)>,
 ) -> SpliceRes {
-    use rustix::fs;
-    // fcntl for input would not improve throughput since
-    // - sender with splice probably increased size already
-    // - sender without splice is bottleneck
-    // Reuse it as a hint to avoid unnecessary `fstat(2)`.
     let dest_is_pipe = (!DEST_IS_STDOUT || !STDOUT_RESIZE_TRIED.replace(true))
         && fcntl_setpipe_size(&dest, MAX_ROOTLESS_PIPE_SIZE).is_ok();
-    // `{ cmd | cat } 2>&1 > dest` avoids `splice(2)` as it does not take `f_pos_lock`
-    // which does not support mixing with `write(2)`.
-    // GNU stull uses it with other cases e.g. `{ cmd & cat file; } > dest`
-    // since thre is no real usecases and providing non-deterministic ordering.
-    // pre-generate page caches.
-    if fs::fadvise(source, 0, None, fs::Advice::Sequential).is_err()
-        // block device has no `f_pos_lock`
-        && !dest_is_pipe && fs::fstat(&dest).is_ok_and(|s| fs::FileType::from_raw_mode(s.st_mode).is_file())
-    {
+    if DEST_IS_STDOUT && !dest_is_pipe && !check_stdout(source, dest, types) {
         return Ok(Err(()));
     }
+    let _ = fs::fadvise(source, 0, None, fs::Advice::Sequential);
     let cached = PIPE_CACHE.take();
     let is_new_pipe = cached.is_none();
     let Ok((pipe_rd, pipe_wr)) = cached.map_or_else(std::io::pipe, Ok) else {
@@ -160,8 +179,9 @@ pub fn send_n_bytes(input: impl AsFd, target: impl AsFd, n: u64) -> std::io::Res
     let resize = pipe_size > KERNEL_DEFAULT_PIPE_SIZE;
     // improve throughput if output is pipe
     // expected that input is already extended if it is coming from splice
-    if resize {
-        let _ = fcntl_setpipe_size(&target, pipe_size);
+    let dest_is_pipe = resize && fcntl_setpipe_size(&target, pipe_size).is_ok();
+    if n != 0 && !dest_is_pipe && !check_stdout(&input, &target, None) {
+        return std::io::copy(&mut RawReader(input).take(n), &mut RawWriter(target));
     }
     let Some((broker_r, broker_w)) = PIPE_CACHE.take().or_else(|| {
         // use std::io::pipe to avoid fcntl when it is not useful
@@ -237,13 +257,49 @@ pub fn dev_null() -> Option<std::fs::File> {
         .write(true)
         .open("/dev/null")
         .ok()?;
-    let stat = rustix::fs::fstat(&null).ok()?;
+    let stat = fs::fstat(&null).ok()?;
     let dev = stat.st_rdev;
-    ((rustix::fs::major(dev), rustix::fs::minor(dev)) == (1, 3)).then_some(null)
+    ((fs::major(dev), fs::minor(dev)) == (1, 3)).then_some(null)
 }
 
 // Less noisy wrapper around tee syscall
 #[inline]
 pub fn tee(source: &impl AsFd, target: &impl AsFd, len: usize) -> rustix::io::Result<usize> {
     rustix::pipe::tee(source, target, len, SpliceFlags::empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn shared_stdout_file_types() {
+        use FileType::{CharacterDevice, Fifo, RegularFile, Socket};
+        for source in [Socket, Fifo] {
+            assert!(!can_splice_to_stdout(source, RegularFile));
+            assert!(can_splice_to_stdout(source, Fifo));
+            assert!(can_splice_to_stdout(source, Socket));
+        }
+        assert!(can_splice_to_stdout(RegularFile, RegularFile));
+        assert!(can_splice_to_stdout(CharacterDevice, RegularFile));
+    }
+
+    #[test]
+    fn shared_stdout_fallback_leaves_input_unread() {
+        let (mut input, mut peer) = UnixStream::pair().unwrap();
+        let mut output = tempfile::tempfile().unwrap();
+        peer.write_all(b"abcdef").unwrap();
+        drop(peer);
+        assert!(
+            splice_unbounded_auto::<true>(&input, &mut output, None)
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(send_n_bytes(&input, &output, 3).unwrap(), 3);
+        let mut rest = Vec::new();
+        input.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, b"def");
+        assert_eq!(output.metadata().unwrap().len(), 3);
+    }
 }

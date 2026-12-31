@@ -7,6 +7,7 @@
 
 mod platform;
 
+#[cfg(not(unix))]
 use crate::platform::is_safe_overwrite;
 use clap::{Arg, ArgAction, Command};
 use memchr::memchr2;
@@ -362,11 +363,24 @@ fn cat_handle<R: FdReadable>(
     options: &OutputOptions,
     state: &mut OutputState,
 ) -> CatResult<()> {
-    if options.can_print_fast() {
-        print_fast(handle)
-    } else {
-        print_lines(handle, options, state)
+    #[cfg(unix)]
+    let file_types = platform::check_io(&handle.reader, &io::stdout())?;
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    let _ = file_types;
+
+    if !options.can_print_fast() {
+        return print_lines(handle, options, state);
     }
+    let stdout = io::stdout();
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let mut stdout = stdout;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if uucore::pipes::splice_unbounded_auto::<true>(&handle.reader, &mut stdout, file_types)?
+        .is_ok()
+    {
+        return Ok(());
+    }
+    print_unbuffered(handle, stdout)
 }
 
 fn cat_path(path: &OsString, options: &OutputOptions, state: &mut OutputState) -> CatResult<()> {
@@ -374,6 +388,7 @@ fn cat_path(path: &OsString, options: &OutputOptions, state: &mut OutputState) -
         InputType::StdIn => {
             let stdin = io::stdin();
             let is_interactive = stdin.is_terminal();
+            #[cfg(not(unix))]
             if !is_safe_overwrite(&stdin, &io::stdout()) {
                 return Err(CatError::OutputIsInput);
             }
@@ -390,6 +405,7 @@ fn cat_path(path: &OsString, options: &OutputOptions, state: &mut OutputState) -
         InputType::Socket => Err(CatError::NoSuchDeviceOrAddress),
         _ => {
             let file = File::open(path)?;
+            #[cfg(not(unix))]
             if !is_safe_overwrite(&file, &io::stdout()) {
                 return Err(CatError::OutputIsInput);
             }
@@ -480,23 +496,6 @@ fn get_input_type(path: &OsString) -> CatResult<InputType> {
             ft_debug: format!("{ft:?}"),
         }),
     }
-}
-
-/// Writes handle to stdout with no configuration. This allows a
-/// simple memory copy.
-fn print_fast<R: FdReadable>(handle: &mut InputHandle<R>) -> CatResult<()> {
-    let stdout = io::stdout();
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    let mut stdout = stdout;
-    // Try to use the splice() system call for faster writing. If it works, we're done.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    if uucore::pipes::splice_unbounded_auto::<true>(&handle.reader, &mut stdout)?.is_ok() {
-        return Ok(());
-    }
-
-    // If we're not on Linux or Android, or the splice() call failed,
-    // fall back on slower writing.
-    print_unbuffered(handle, stdout)
 }
 
 #[cfg_attr(any(target_os = "linux", target_os = "android"), inline(never))] // splice fast-path does not require this allocation
