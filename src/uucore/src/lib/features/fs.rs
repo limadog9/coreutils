@@ -75,6 +75,11 @@ pub struct FileInformation(
 );
 
 impl FileInformation {
+    #[cfg(unix)]
+    pub fn file_type(&self) -> rustix::fs::FileType {
+        rustix::fs::FileType::from_raw_mode(self.0.st_mode)
+    }
+
     /// Get information from a currently open file
     #[cfg(not(windows))]
     pub fn from_file(file: &impl AsFd) -> IOResult<Self> {

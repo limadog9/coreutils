@@ -7,6 +7,7 @@
 
 mod platform;
 
+#[cfg(not(unix))]
 use crate::platform::is_safe_overwrite;
 use clap::{Arg, ArgAction, Command};
 use memchr::memchr2;
@@ -362,7 +363,13 @@ fn cat_handle<R: FdReadable>(
     options: &OutputOptions,
     state: &mut OutputState,
 ) -> CatResult<()> {
+    #[cfg(unix)]
+    let can_splice = platform::check_io(&handle.reader, &io::stdout())?;
     if options.can_print_fast() {
+        #[cfg(unix)]
+        if !can_splice {
+            return print_unbuffered(handle, io::stdout());
+        }
         print_fast(handle)
     } else {
         print_lines(handle, options, state)
@@ -374,6 +381,7 @@ fn cat_path(path: &OsString, options: &OutputOptions, state: &mut OutputState) -
         InputType::StdIn => {
             let stdin = io::stdin();
             let is_interactive = stdin.is_terminal();
+            #[cfg(not(unix))]
             if !is_safe_overwrite(&stdin, &io::stdout()) {
                 return Err(CatError::OutputIsInput);
             }
@@ -390,6 +398,7 @@ fn cat_path(path: &OsString, options: &OutputOptions, state: &mut OutputState) -
         InputType::Socket => Err(CatError::NoSuchDeviceOrAddress),
         _ => {
             let file = File::open(path)?;
+            #[cfg(not(unix))]
             if !is_safe_overwrite(&file, &io::stdout()) {
                 return Err(CatError::OutputIsInput);
             }
