@@ -3043,6 +3043,21 @@ fn test_du_long_path_from_unreadable() {
 
 #[test]
 #[cfg(all(unix, not(target_os = "android")))]
+fn test_du_hard_link_as_operand_and_directory_entry() {
+    let ts = TestScenario::new(util_name!());
+    ts.fixtures.mkdir("dir");
+    ts.fixtures.write("dir/file", "hello");
+    ts.fixtures.hard_link("dir/file", "link");
+
+    // The operand and the directory entry come from different metadata APIs.
+    ts.ucmd()
+        .args(&["--inodes", "-a", "link", "dir"])
+        .succeeds()
+        .stdout_is("1\tlink\n1\tdir\n");
+}
+
+#[test]
+#[cfg(all(unix, not(target_os = "android")))]
 fn test_du_hard_links_multiple_dirs_in_args() {
     let ts = TestScenario::new(util_name!());
     let at = &ts.fixtures;

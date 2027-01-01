@@ -25,6 +25,8 @@ use std::time::SystemTime;
 use uucore::diagnostics::OptionValue;
 use uucore::display::{Quotable, print_verbatim};
 use uucore::error::{FromIo, UError, UIoError, UResult, USimpleError, set_exit_code};
+#[cfg(unix)]
+use uucore::fs::FileInfo;
 use uucore::fs::SYMLINK_FOLLOW_LIMIT;
 use uucore::fsext::{MetadataTimeField, metadata_get_time};
 use uucore::i18n::decimal::{group_digits, locale_grouping_separator_bytes};
@@ -179,10 +181,12 @@ impl BlockSize {
     }
 }
 
+// Windows file IDs need 128 bits.
+#[cfg(windows)]
 #[derive(PartialEq, Eq, Hash, Clone, Copy)]
 struct FileInfo {
     file_id: u128,
-    dev_id: u64,
+    dev: u64,
 }
 
 struct Stat {
@@ -239,13 +243,6 @@ impl Stat {
         // Get metadata for the directory itself using fstat
         let safe_metadata = dir_fd.metadata()?;
 
-        // Create file info from the safe metadata
-        let file_info = safe_metadata.file_info();
-        let file_info_option = Some(FileInfo {
-            file_id: file_info.inode() as u128,
-            dev_id: file_info.device(),
-        });
-
         let blocks = safe_metadata.blocks();
 
         // Create a temporary std::fs::Metadata by reading the same path
@@ -263,7 +260,7 @@ impl Stat {
             },
             blocks,
             inodes: 1,
-            inode: file_info_option,
+            inode: Some(safe_metadata.file_info()),
             metadata: std_metadata,
             latest_time,
         })
@@ -330,10 +327,7 @@ fn get_blocks(path: &Path, _metadata: &Metadata) -> u64 {
     reason = "fn sig must match on all platforms"
 )]
 fn get_file_info(_path: &Path, metadata: &Metadata) -> Option<FileInfo> {
-    Some(FileInfo {
-        file_id: metadata.ino() as u128,
-        dev_id: metadata.dev(),
-    })
+    Some(FileInfo::from(metadata))
 }
 
 #[cfg(windows)]
@@ -358,7 +352,7 @@ fn get_file_info(path: &Path, _metadata: &Metadata) -> Option<FileInfo> {
         if success != 0 {
             result = Some(FileInfo {
                 file_id: std::mem::transmute::<FILE_ID_128, u128>(file_info.FileId),
-                dev_id: file_info.VolumeSerialNumber,
+                dev: file_info.VolumeSerialNumber,
             });
         }
     }
@@ -560,11 +554,7 @@ fn safe_du(
         let is_dir = (lstat.st_mode as u32 & S_IFMT) == S_IFDIR;
         let entry_stat = lstat;
 
-        #[allow(clippy::unnecessary_cast)]
-        let file_info = (entry_stat.st_ino != 0).then_some(FileInfo {
-            file_id: entry_stat.st_ino as u128,
-            dev_id: entry_stat.st_dev as u64,
-        });
+        let file_info = (entry_stat.st_ino != 0).then(|| FileInfo::from_stat(&entry_stat));
 
         let safe_metadata = uucore::safe_traversal::Metadata::from_stat(entry_stat);
         let latest_time = options
@@ -621,7 +611,7 @@ fn safe_du(
         // A mount skipped here can still be a later command-line operand.
         if options.one_file_system
             && let (Some(this_inode), Some(my_inode)) = (this_stat.inode, my_stat.inode)
-            && this_inode.dev_id != my_inode.dev_id
+            && this_inode.dev != my_inode.dev
         {
             continue;
         }
@@ -775,7 +765,7 @@ fn du_regular(
                             if options.one_file_system
                                 && let (Some(this_inode), Some(my_inode)) =
                                     (this_stat.inode, my_stat.inode)
-                                && this_inode.dev_id != my_inode.dev_id
+                                && this_inode.dev != my_inode.dev
                             {
                                 continue;
                             }
