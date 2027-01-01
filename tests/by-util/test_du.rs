@@ -508,6 +508,22 @@ fn test_du_block_size_grouping_in_locale_encoding() {
 }
 
 #[test]
+fn test_du_block_size_unit_with_total() {
+    let ts = TestScenario::new(util_name!());
+    ts.fixtures.make_file("big").set_len(12 * 1024).unwrap();
+    ts.fixtures.write("small", "x");
+
+    ts.ucmd()
+        .args(&["-Ac0", "-BKiB", "big", "small"])
+        .succeeds()
+        .stdout_only("12KiB\tbig\x001KiB\tsmall\x0013KiB\ttotal\0");
+    ts.ucmd()
+        .args(&["--inodes", "-c", "-BKiB", "big", "small"])
+        .succeeds()
+        .stdout_only("1\tbig\n1\tsmall\n2\ttotal\n");
+}
+
+#[test]
 fn test_du_binary_block_size() {
     let ts = TestScenario::new(util_name!());
     let at = &ts.fixtures;

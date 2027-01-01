@@ -168,13 +168,15 @@ impl BlockSize {
         })
     }
 
-    /// The digits of `count`, grouped when SIZE asked for it.
-    fn digits(&self, count: u64) -> Vec<u8> {
-        let digits = count.to_string();
+    fn write_count(&self, out: &mut impl Write, count: u64) -> io::Result<()> {
         if self.group_digits {
-            group_digits(digits.as_bytes(), locale_grouping_separator_bytes())
+            let digits = count.to_string();
+            out.write_all(&group_digits(
+                digits.as_bytes(),
+                locale_grouping_separator_bytes(),
+            ))
         } else {
-            digits.into_bytes()
+            write!(out, "{count}")
         }
     }
 }
@@ -986,29 +988,26 @@ impl StatPrinter {
         Ok(())
     }
 
-    fn convert_size(&self, size: u64) -> Vec<u8> {
+    fn write_size(&self, out: &mut impl Write, size: u64) -> io::Result<()> {
+        use uucore::format::human::{SizeFormat as HumanFormat, human_readable};
+
         match &self.size_format {
-            SizeFormat::HumanDecimal => uucore::format::human::human_readable(
-                size,
-                uucore::format::human::SizeFormat::Decimal,
-            )
-            .into_bytes(),
-            SizeFormat::HumanBinary => uucore::format::human::human_readable(
-                size,
-                uucore::format::human::SizeFormat::Binary,
-            )
-            .into_bytes(),
+            SizeFormat::HumanDecimal => {
+                out.write_all(human_readable(size, HumanFormat::Decimal).as_bytes())
+            }
+            SizeFormat::HumanBinary => {
+                out.write_all(human_readable(size, HumanFormat::Binary).as_bytes())
+            }
             SizeFormat::BlockSize(block_size) => {
                 if self.inodes {
-                    // --inodes ignores the block size (-B), but not its digit grouping
-                    block_size.digits(size)
-                } else {
-                    let mut blocks = block_size.digits(size.div_ceil(block_size.bytes));
-                    if let Some(unit) = &block_size.unit {
-                        blocks.extend_from_slice(unit.as_bytes());
-                    }
-                    blocks
+                    // --inodes ignores the block size and unit, but honors grouping.
+                    return block_size.write_count(out, size);
                 }
+                block_size.write_count(out, size.div_ceil(block_size.bytes))?;
+                if let Some(unit) = &block_size.unit {
+                    out.write_all(unit.as_bytes())?;
+                }
+                Ok(())
             }
         }
     }
@@ -1022,20 +1021,21 @@ impl StatPrinter {
     }
 
     fn write_size_and_time(&self, size: u64, time: Option<SystemTime>) -> UResult<()> {
-        stdout().write_all(&self.convert_size(size))?;
-        write!(stdout(), "\t")?;
+        let mut out = stdout().lock();
+        self.write_size(&mut out, size)?;
+        write!(out, "\t")?;
 
         if self.time.is_some() {
             if let Some(time) = time {
                 format_system_time(
-                    &mut stdout(),
+                    &mut out,
                     time,
                     &self.time_format,
                     FormatSystemTimeFallback::IntegerError,
                 )?;
-                write!(stdout(), "\t")?;
+                write!(out, "\t")?;
             } else {
-                write!(stdout(), "???\t")?;
+                write!(out, "???\t")?;
             }
         }
 
